@@ -13,7 +13,7 @@ This file records the choice. It does not replace the earlier library, lock, or 
 - A PDF becomes ordinary chunks. The heading is `{filename stem} > Page N`. There is no page field and no sibling Markdown file. Images are listed as `asset` and are not embedded.
 - Image and PDF bytes wait in `src/media_stage/` until Approve. The review screen shows them in the same list as Markdown proposals. Format does not run on those bytes. Format of a note shields a closed mermaid fence and an embed, then splices the original back.
 - A PDF with no text layer may be published as zero chunks. A read or decrypt error does not replace the last good index. A single page whose own extract throws becomes an empty string and that page is dropped. That is not a failure of the file. Only the first 100 pages are indexed. That sentence is a file-row warning, not retrieved prose. The size check (8 MB) happens before pypdf. Markdown stays at 1 MB.
-- Answer generation may add at most one closed mermaid fence. `MAX_TOKENS` is 1200. The follow-up rewrite stays at 80. Format stays at 4096.
+- Answer generation adds one closed mermaid fence when the user asks for a diagram, and does not add one otherwise. `MAX_TOKENS` is 1200. The follow-up rewrite stays at 80. Format stays at 4096.
 
 ## Why the PDF stays the file
 
