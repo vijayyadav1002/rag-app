@@ -22,7 +22,7 @@ Add `copilot` as a provider in the PROVIDERS map so a user can run:
 
 ```
 LLM_PROVIDER=copilot
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 GH_TOKEN=ghp_...
 ```
 
@@ -83,7 +83,7 @@ Update `.env.example` with a copilot block:
 # --- GitHub Copilot (requires a GitHub PAT with copilot scope,
 # or an OAuth token from the device flow)
 # LLM_PROVIDER=copilot
-# LLM_MODEL=gpt-4o
+# LLM_MODEL=gpt-6-luna   # recommended; unset auto-selects from /models
 # GH_TOKEN=ghp_...
 ```
 
