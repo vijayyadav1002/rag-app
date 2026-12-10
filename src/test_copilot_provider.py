@@ -1,0 +1,482 @@
+"""
+Checks for the Copilot provider in llm.py. Run from src/: python test_copilot_provider.py
+
+No real Copilot, no network, no real token. Two layers:
+- unit tests patch urllib.request.urlopen (token exchange, cache, lock,
+  /models filtering, 401/403/429) and the clock (expiry);
+- gateway tests start a throwaway local HTTP server that plays both the token
+  endpoint and api.githubcopilot.com, and drive the real openai SDK through
+  complete() / stream() (headers, streaming, cancel, 429, 401).
+  They are skipped when the openai package is not installed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import threading
+import unittest
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+import llm
+
+try:
+    import openai  # noqa: F401
+
+    HAVE_OPENAI = True
+except ImportError:
+    HAVE_OPENAI = False
+
+NOW = 1_800_000_000.0
+PAT = "test-pat-not-real"
+
+
+class FakeResponse:
+    def __init__(self, body: dict) -> None:
+        self._raw = json.dumps(body).encode()
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def http_error(code: int, headers: dict | None = None) -> urllib.error.HTTPError:
+    msg = urllib.error.HTTPError("http://x", code, "err", headers or {}, None)  # type: ignore[arg-type]
+    return msg
+
+
+MODELS = {
+    "data": [
+        {"id": "text-embedding-3-small", "capabilities": {"type": "embeddings"}},
+        {"id": "gpt-6-luna", "capabilities": {"type": "chat"}},
+        {"id": "no-caps"},
+        {"id": "claude-sonnet-4.5", "capabilities": {"type": "chat"}},
+    ]
+}
+
+
+class CopilotTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        llm._COPILOT_SESSIONS.clear()
+        llm._COPILOT_CATALOG.clear()
+        env = {
+            "LLM_PROVIDER": "copilot",
+            "GH_TOKEN": PAT,
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("LLM_MODEL", "LLM_BASE_URL", "COPILOT_INTEGRATION_ID", "COPILOT_TOKEN", "LLM_API_KEY"):
+            os.environ.pop(name, None)
+        clock = mock.patch.object(llm.time, "time", lambda: self.now)
+        self.now = NOW
+        clock.start()
+        self.addCleanup(clock.stop)
+
+
+class TokenExchangeTests(CopilotTestCase):
+    def fake_urlopen(self, calls: list, expires_in: float = 1800):
+        def urlopen(request, timeout=None):
+            calls.append(request)
+            if request.full_url == llm.COPILOT_TOKEN_URL:
+                n = sum(1 for r in calls if r.full_url == llm.COPILOT_TOKEN_URL)
+                return FakeResponse({"token": f"session-{n}", "expires_at": self.now + expires_in})
+            if request.full_url.endswith("/models"):
+                return FakeResponse(MODELS)
+            raise AssertionError(request.full_url)
+
+        return urlopen
+
+    def exchanges(self, calls: list) -> int:
+        return sum(1 for r in calls if r.full_url == llm.COPILOT_TOKEN_URL)
+
+    def test_exchange_sends_bearer_and_api_version(self) -> None:
+        calls: list = []
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen(calls)):
+            token, expires_at = llm._copilot_exchange(PAT)
+        self.assertEqual(token, "session-1")
+        self.assertEqual(expires_at, NOW + 1800)
+        req = calls[0]
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {PAT}")
+        self.assertEqual(req.get_header("X-github-api-version"), "2022-11-28")
+
+    def test_second_call_within_ttl_makes_zero_exchange_requests(self) -> None:
+        calls: list = []
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen(calls)):
+            first = llm._copilot_session(PAT)
+            self.now += 600
+            second = llm._copilot_session(PAT)
+        self.assertEqual(first, second)
+        self.assertEqual(self.exchanges(calls), 1)
+
+    def test_refreshes_inside_the_five_minute_margin(self) -> None:
+        calls: list = []
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen(calls)):
+            llm._copilot_session(PAT)
+            self.now += 1800 - 301  # 301 s left: still cached
+            self.assertEqual(llm._copilot_session(PAT), "session-1")
+            self.now += 2  # 299 s left: inside the margin
+            self.assertEqual(llm._copilot_session(PAT), "session-2")
+        self.assertEqual(self.exchanges(calls), 2)
+
+    def test_expired_cache_entry_is_re_exchanged(self) -> None:
+        calls: list = []
+        llm._COPILOT_SESSIONS[PAT] = ("stale", self.now - 10)
+        with mock.patch("urllib.request.urlopen", self.fake_urlopen(calls)):
+            self.assertEqual(llm._copilot_session(PAT), "session-1")
+        self.assertEqual(self.exchanges(calls), 1)
+
+    def test_lock_collapses_concurrent_callers_to_one_exchange(self) -> None:
+        calls: list = []
+        gate = threading.Event()
+        inner = self.fake_urlopen(calls)
+
+        def slow(request, timeout=None):
+            gate.wait(2)  # hold the exchange open so every thread piles up
+            return inner(request, timeout)
+
+        with mock.patch("urllib.request.urlopen", slow), ThreadPoolExecutor(20) as pool:
+            futures = [pool.submit(llm._copilot_session, PAT) for _ in range(20)]
+            gate.set()
+            tokens = {f.result(timeout=10) for f in futures}
+        self.assertEqual(tokens, {"session-1"})
+        self.assertEqual(self.exchanges(calls), 1)
+
+    def test_401_and_403_name_the_copilot_scope(self) -> None:
+        for code in (401, 403):
+            llm._COPILOT_SESSIONS.clear()
+            with self.subTest(code=code), mock.patch(
+                "urllib.request.urlopen", side_effect=http_error(code)
+            ):
+                with self.assertRaises(llm.LLMConfigError) as ctx:
+                    llm._copilot_session(PAT)
+                self.assertIn("`copilot` scope", str(ctx.exception))
+                self.assertIn(str(code), str(ctx.exception))
+                self.assertNotIn(PAT, str(ctx.exception))
+
+    def test_exchange_failure_is_not_retried(self) -> None:
+        urlopen = mock.Mock(side_effect=http_error(401))
+        with mock.patch("urllib.request.urlopen", urlopen):
+            with self.assertRaises(llm.LLMConfigError):
+                llm._copilot_session(PAT)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_429_on_exchange_gives_reset_message(self) -> None:
+        reset = str(int(self.now + 600))
+        with mock.patch("urllib.request.urlopen", side_effect=http_error(429, {"x-ratelimit-reset": reset})):
+            with self.assertRaises(llm.LLMRateLimitError) as ctx:
+                llm._copilot_session(PAT)
+        self.assertIn("quota resets at", str(ctx.exception))
+        self.assertIn("in 10 min", str(ctx.exception))
+
+
+class QuotaMessageTests(CopilotTestCase):
+    def test_epoch_seconds(self) -> None:
+        text = llm._copilot_reset_text({"x-ratelimit-reset": str(int(NOW + 125))})
+        self.assertRegex(text, r"quota resets at \d{4}-\d\d-\d\d \d\d:\d\d UTC \(in 3 min\)")
+
+    def test_relative_seconds(self) -> None:
+        self.assertIn("in 2 min", llm._copilot_reset_text({"x-ratelimit-reset": "90"}))
+
+    def test_epoch_milliseconds(self) -> None:
+        self.assertIn("in 1 min", llm._copilot_reset_text({"x-ratelimit-reset": str(int((NOW + 30) * 1000))}))
+
+    def test_iso_timestamp(self) -> None:
+        self.assertIn("2027-01-15 08:00 UTC", llm._copilot_reset_text({"x-ratelimit-reset": "2027-01-15T08:00:00Z"}))
+
+    def test_retry_after_fallback(self) -> None:
+        self.assertIn("in 1 min", llm._copilot_reset_text({"retry-after": "30"}))
+
+    def test_missing_header_still_explains_quota(self) -> None:
+        msg = str(llm._copilot_rate_limit_error({}))
+        self.assertIn("did not say when", msg)
+        self.assertIn("premium-request quota", msg)
+
+
+class ModelDiscoveryTests(CopilotTestCase):
+    def fake(self, calls: list, reject_ids: tuple[str, ...] = (), models: dict | None = None):
+        def urlopen(request, timeout=None):
+            calls.append(request)
+            if request.full_url == llm.COPILOT_TOKEN_URL:
+                return FakeResponse({"token": "session", "expires_at": self.now + 1800})
+            integration = request.get_header("Copilot-integration-id")
+            if integration in reject_ids:
+                raise http_error(400)
+            return FakeResponse(MODELS if models is None else models)
+
+        return urlopen
+
+    def test_only_chat_capable_models_are_kept(self) -> None:
+        self.assertEqual(llm._copilot_chat_ids(MODELS), ["gpt-6-luna", "claude-sonnet-4.5"])
+
+    def test_unset_llm_model_auto_selects_first_chat_model(self) -> None:
+        calls: list = []
+        err = io.StringIO()
+        with mock.patch("urllib.request.urlopen", self.fake(calls)), contextlib.redirect_stderr(err):
+            s = llm.load_settings()
+            again = llm.load_settings()  # catalog cached: no second /models
+        self.assertEqual((s.provider, s.driver, s.model), ("copilot", "copilot", "gpt-6-luna"))
+        self.assertEqual(again.model, "gpt-6-luna")
+        self.assertEqual(sum(1 for r in calls if r.full_url.endswith("/models")), 1)
+        self.assertEqual(s.base_url, "https://api.githubcopilot.com")
+        self.assertIn("claude-sonnet-4.5", err.getvalue())
+        self.assertNotIn("text-embedding", err.getvalue())
+
+    def test_no_chat_models_is_a_config_error(self) -> None:
+        with mock.patch("urllib.request.urlopen", self.fake([], models={"data": []})):
+            with self.assertRaises(llm.LLMConfigError):
+                llm.load_settings()
+
+    def test_set_llm_model_skips_discovery(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        urlopen = mock.Mock(side_effect=AssertionError("no network expected"))
+        with mock.patch("urllib.request.urlopen", urlopen):
+            self.assertEqual(llm.load_settings().model, "gpt-6-luna")
+
+    def test_set_but_missing_model_warns_and_does_not_fail(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-9-missing"
+        err = io.StringIO()
+        with mock.patch("urllib.request.urlopen", self.fake([])), contextlib.redirect_stderr(err):
+            llm.warn_model_mismatch()
+        self.assertIn("'gpt-9-missing' is not in the Copilot catalog", err.getvalue())
+
+    def test_present_model_does_not_warn(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        err = io.StringIO()
+        with mock.patch("urllib.request.urlopen", self.fake([])), contextlib.redirect_stderr(err):
+            llm.warn_model_mismatch()
+        self.assertNotIn("not in the Copilot catalog", err.getvalue())
+
+    def test_startup_logs_premium_request_quota(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        err = io.StringIO()
+        with mock.patch("urllib.request.urlopen", self.fake([])), contextlib.redirect_stderr(err):
+            llm.warn_model_mismatch()
+        self.assertIn("premium-request quota, not an API key balance", err.getvalue())
+
+    def test_models_request_carries_session_token_and_headers(self) -> None:
+        calls: list = []
+        with mock.patch("urllib.request.urlopen", self.fake(calls)), contextlib.redirect_stderr(io.StringIO()):
+            llm.load_settings()
+        req = [r for r in calls if r.full_url.endswith("/models")][0]
+        self.assertEqual(req.get_header("Authorization"), "Bearer session")
+        self.assertEqual(req.get_header("Copilot-integration-id"), "vscode-chat")
+        self.assertEqual(req.get_header("X-github-api-version"), "2022-11-28")
+
+    def test_default_integration_id_is_not_probed_twice(self) -> None:
+        calls: list = []
+        with mock.patch("urllib.request.urlopen", self.fake(calls)), contextlib.redirect_stderr(io.StringIO()):
+            llm.load_settings()
+        self.assertEqual(sum(1 for r in calls if r.full_url.endswith("/models")), 1)
+
+    def test_custom_integration_id_is_used_when_accepted(self) -> None:
+        os.environ["COPILOT_INTEGRATION_ID"] = "rag-app"
+        with mock.patch("urllib.request.urlopen", self.fake([])), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(llm._copilot_resolve(llm.Settings("copilot", "copilot", "m", PAT, "https://api.githubcopilot.com"))[0], "rag-app")
+
+    def test_rejected_custom_integration_id_falls_back_to_vscode_chat(self) -> None:
+        os.environ["COPILOT_INTEGRATION_ID"] = "rag-app"
+        calls: list = []
+        err = io.StringIO()
+        s = llm.Settings("copilot", "copilot", "m", PAT, "https://api.githubcopilot.com")
+        with mock.patch("urllib.request.urlopen", self.fake(calls, reject_ids=("rag-app",))), contextlib.redirect_stderr(err):
+            integration, ids = llm._copilot_resolve(s)
+        self.assertEqual(integration, "vscode-chat")
+        self.assertEqual(ids, ["gpt-6-luna", "claude-sonnet-4.5"])
+        self.assertIn("falling back to 'vscode-chat'", err.getvalue())
+
+    def test_models_401_and_403_raise_scope_error(self) -> None:
+        for code in (401, 403):
+            llm._COPILOT_SESSIONS.clear()
+            llm._COPILOT_CATALOG.clear()
+
+            def urlopen(request, timeout=None, code=code):
+                if request.full_url == llm.COPILOT_TOKEN_URL:
+                    return FakeResponse({"token": "session", "expires_at": self.now + 1800})
+                raise http_error(code)
+
+            with self.subTest(code=code), mock.patch("urllib.request.urlopen", urlopen):
+                with self.assertRaises(llm.LLMConfigError) as ctx:
+                    llm.load_settings()
+                self.assertIn("`copilot` scope", str(ctx.exception))
+
+    def test_unknown_provider_error_lists_copilot(self) -> None:
+        os.environ["LLM_PROVIDER"] = "nope"
+        with self.assertRaises(llm.LLMConfigError) as ctx:
+            llm.load_settings()
+        self.assertIn("copilot", str(ctx.exception))
+
+    def test_key_env_order(self) -> None:
+        os.environ["LLM_MODEL"] = "m"
+        os.environ["COPILOT_TOKEN"] = "from-copilot-token"
+        os.environ["LLM_API_KEY"] = "from-llm-api-key"
+        self.assertEqual(llm.load_settings().api_key, PAT)  # GH_TOKEN first
+        del os.environ["GH_TOKEN"]
+        self.assertEqual(llm.load_settings().api_key, "from-copilot-token")
+
+    def test_no_silent_fallback_to_another_provider(self) -> None:
+        os.environ.pop("GH_TOKEN")
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-should-not-be-used"
+        os.environ["OPENAI_API_KEY"] = "sk-should-not-be-used"
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        with self.assertRaises(llm.LLMConfigError):
+            llm.load_settings()
+        # a failing exchange surfaces the error instead of routing elsewhere
+        os.environ["GH_TOKEN"] = PAT
+        with mock.patch("urllib.request.urlopen", side_effect=http_error(403)):
+            with self.assertRaises(llm.LLMConfigError):
+                llm.complete("s", "u")
+
+
+class GatewayHandler(BaseHTTPRequestHandler):
+    server: "GatewayServer"
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def _json(self, code: int, body: dict, headers: dict | None = None) -> None:
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        gw = self.server
+        gw.seen.append(("GET", self.path, dict(self.headers)))
+        if self.path == "/copilot_internal/v2/token":
+            gw.exchanges += 1
+            return self._json(200, {"token": "session-abc", "expires_at": gw.clock() + 1800})
+        if self.path == "/models":
+            return self._json(200, MODELS)
+        self._json(404, {})
+
+    def do_POST(self) -> None:
+        gw = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        gw.seen.append(("POST", self.path, dict(self.headers)))
+        if gw.chat_status == 429:
+            return self._json(
+                429,
+                {"error": {"message": "quota"}},
+                {"x-ratelimit-reset": str(int(gw.clock() + 3600)), "x-should-retry": "false"},
+            )
+        if gw.chat_status in (401, 403):
+            return self._json(gw.chat_status, {"error": {"message": "nope"}})
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for word in ("one ", "two ", "three"):
+                chunk = {"choices": [{"index": 0, "delta": {"content": word}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        self._json(
+            200,
+            {
+                "id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hello from copilot"}}],
+            },
+        )
+
+
+class GatewayServer(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), GatewayHandler)
+        self.seen: list = []
+        self.exchanges = 0
+        self.chat_status = 200
+        self.clock = lambda: NOW
+
+
+@unittest.skipUnless(HAVE_OPENAI, "openai package not installed")
+class GatewayTests(CopilotTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.gw = GatewayServer()
+        threading.Thread(target=self.gw.serve_forever, daemon=True).start()
+        self.addCleanup(self.gw.server_close)
+        self.addCleanup(self.gw.shutdown)
+        base = f"http://127.0.0.1:{self.gw.server_address[1]}"
+        os.environ["LLM_BASE_URL"] = base
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        patcher = mock.patch.object(llm, "COPILOT_TOKEN_URL", f"{base}/copilot_internal/v2/token")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def posts(self) -> list:
+        return [s for s in self.gw.seen if s[0] == "POST"]
+
+    def test_complete_sends_session_token_and_copilot_headers(self) -> None:
+        self.assertEqual(llm.complete("sys", "hi"), "hello from copilot")
+        headers = {k.lower(): v for k, v in self.posts()[0][2].items()}
+        self.assertEqual(headers["authorization"], "Bearer session-abc")
+        self.assertEqual(headers["copilot-integration-id"], "vscode-chat")
+        self.assertEqual(headers["x-github-api-version"], "2022-11-28")
+
+    def test_session_is_exchanged_once_and_reused(self) -> None:
+        llm.complete("sys", "one")
+        llm.complete("sys", "two")
+        self.assertEqual(self.gw.exchanges, 1)
+
+    def test_expiry_triggers_automatic_re_exchange(self) -> None:
+        llm.complete("sys", "one")
+        self.now += 1700  # inside the 5 min margin of a 1800 s token
+        self.gw.clock = lambda: self.now
+        llm.complete("sys", "two")
+        self.assertEqual(self.gw.exchanges, 2)
+
+    def test_stream_yields_chunks(self) -> None:
+        self.assertEqual(list(llm.stream("sys", "hi")), ["one ", "two ", "three"])
+
+    def test_stream_honors_cancel(self) -> None:
+        cancel = threading.Event()
+        got = []
+        for piece in llm.stream("sys", "hi", cancel):
+            got.append(piece)
+            cancel.set()
+        self.assertEqual(got, ["one "])
+
+    def test_gateway_429_gives_quota_message_not_sdk_traceback(self) -> None:
+        self.gw.chat_status = 429
+        with self.assertRaises(llm.LLMRateLimitError) as ctx:
+            llm.complete("sys", "hi")
+        self.assertIn("Copilot rate limit hit; quota resets at", str(ctx.exception))
+        self.assertIn("in 60 min", str(ctx.exception))
+        with self.assertRaises(llm.LLMRateLimitError):
+            list(llm.stream("sys", "hi"))
+
+    def test_gateway_401_names_scope_and_drops_cached_session(self) -> None:
+        llm.complete("sys", "warm")
+        self.gw.chat_status = 401
+        with self.assertRaises(llm.LLMConfigError) as ctx:
+            llm.complete("sys", "hi")
+        self.assertIn("`copilot` scope", str(ctx.exception))
+        self.gw.chat_status = 200
+        llm.complete("sys", "again")
+        self.assertEqual(self.gw.exchanges, 2)  # re-exchanged after the rejection
+
+    def test_openai_driver_client_is_untouched(self) -> None:
+        s = llm.Settings("openai", "openai", "m", "k", "http://127.0.0.1:1/v1")
+        client = llm._openai_client(s)
+        self.assertEqual(client.api_key, "k")
+        self.assertNotIn("Copilot-Integration-Id", dict(client.default_headers))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

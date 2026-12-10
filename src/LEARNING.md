@@ -465,6 +465,7 @@ stream(system: str, user: str, cancel=None) -> Iterator[str]
 | `openai` | Chat Completions | `gpt-4o-mini` | `OPENAI_API_KEY` or `LLM_API_KEY` | `https://api.openai.com/v1` |
 | `ollama` | Chat Completions | `llama3.2` | dummy `ollama` if unset | `http://127.0.0.1:11434/v1` |
 | `xai` | Chat Completions | `grok-4.5` | `XAI_API_KEY` or `LLM_API_KEY` | `https://api.x.ai/v1` |
+| `copilot` | Chat Completions after a token exchange | none (recommended `gpt-6-luna`; else first chat model from `/models`) | `GH_TOKEN`, `COPILOT_TOKEN`, or `LLM_API_KEY` | `https://api.githubcopilot.com` |
 
 `openai` here means **the protocol**, not the company. Groq, OpenRouter, vLLM, LM Studio, and anything else OpenAI-compat is:
 
@@ -478,6 +479,8 @@ LLM_API_KEY=...
 If `LLM_PROVIDER` is unset but `ANTHROPIC_API_KEY` is set, we keep the old Anthropic default so existing commands still work.
 
 **`.env`:** copy `.env.example` → `.env`, uncomment **one** provider block. `llm.py`, `chunk.py`, `server.py`, and `auth.py` each call `load_dotenv` on `.env` next to the scripts (`Path(__file__).parent`), not the shell cwd. Variables already in your shell win (`override=False`). `.env` is gitignored. `python llm.py` prints provider/driver/model (not the key). `HOST` and `PORT` are optional; unset, `server.py` listens on `127.0.0.1` port `8000`. `auth.py` loads the same file. `LOCK_PASSWORD` is required for the website only.
+
+**Why Copilot needs a token exchange, not a static key.** An OpenAI or xAI key is a long-lived secret you paste once and send on every request. Copilot has no such key. What you hold is a GitHub identity token (a PAT with the `copilot` scope, or an OAuth token from the device flow). GitHub will not let that token talk to the model gateway directly. You trade it once at `api.github.com/copilot_internal/v2/token` for a **session token** that lasts about 30 minutes and is the only thing `api.githubcopilot.com` accepts. That is why `llm.py` keeps a small in-memory cache: reuse the session token, and re-exchange 5 minutes before `expires_at` so a request never leaves with a token about to die. A lock makes concurrent callers share one exchange instead of racing. The gateway also wants `Copilot-Integration-Id` and `X-GitHub-Api-Version` headers on every call, so `copilot` builds the normal OpenAI client with `default_headers` and reuses `_openai_complete` / `_openai_stream` unchanged. Two other things differ from the other presets. The model catalog depends on the account and plan, so there is no hard-coded default: with `LLM_MODEL` unset, `load_settings()` picks the first chat-capable id from `GET /models` (we recommend `gpt-6-luna`). And usage is metered against your Copilot premium-request quota, so a 429 prints when the quota resets, and there is deliberately no fallback to another provider that would hide it. Tests: `python test_copilot_provider.py`.
 
 **What is local vs remote.** Nomic, FAISS, and the reranker always run on your laptop. `LLM_PROVIDER=ollama` only replaces the *writer*. Eval never calls `llm.py`.
 
