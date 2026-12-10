@@ -351,6 +351,10 @@
         query: turn.query || "",
         scope: typeof turn.scope === "string" ? turn.scope : "",
         wrong: Boolean(turn.wrong),
+        log: turn.log && typeof turn.log.session_id === "string" && typeof turn.log.ts === "string"
+          ? { session_id: turn.log.session_id, ts: turn.log.ts }
+          : null,
+        vote: turn.vote === "up" || turn.vote === "down" ? turn.vote : null,
         chunks: Array.isArray(turn.chunks) ? turn.chunks.map(snapshotChunk).filter(Boolean) : [],
         trace: snapshotTrace(turn.trace),
       };
@@ -818,6 +822,8 @@
         ranking: "",
         scope: "",
         wrong: false,
+        log: null,
+        vote: null,
         trace: null,
         record: null,
         chunks: [],
@@ -842,7 +848,20 @@
         if (view.wrong) postMiss(view);
       });
       view.wrongBtn = wrongBtn;
+      view.voteBtns = {};
       tools.append(copy, wrongBtn);
+      for (const [vote, glyph, label] of [["up", "\u{1F44D}", "Good answer"], ["down", "\u{1F44E}", "Bad answer"]]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ghost vote";
+        btn.textContent = glyph;
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+        btn.addEventListener("click", () => castVote(view, vote));
+        view.voteBtns[vote] = btn;
+        tools.append(btn);
+      }
+      paintVote(view);
       article.append(asked, details, bot, answer, tools);
       threadEl.append(article);
       syncEmpty();
@@ -868,6 +887,29 @@
           sources: sources,
         }),
       }).catch(() => {});
+    }
+
+    function castVote(view, vote) {
+      if (!view.log || view.vote === vote) return;
+      view.vote = vote;
+      if (view.record) {
+        view.record.vote = vote;
+        persist();
+      }
+      paintVote(view);
+      fetch("/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: view.log.session_id, ts: view.log.ts, vote: vote }),
+      }).catch(() => {});
+    }
+
+    function paintVote(view) {
+      for (const [vote, btn] of Object.entries(view.voteBtns || {})) {
+        btn.disabled = !view.log;
+        btn.classList.toggle("vote-on", view.vote === vote);
+        btn.setAttribute("aria-pressed", view.vote === vote ? "true" : "false");
+      }
     }
 
     function paintWrong(view) {
@@ -1304,6 +1346,8 @@
         query: active.query || "",
         scope: active.scope || "",
         wrong: Boolean(active.wrong),
+        log: active.log || null,
+        vote: active.vote || null,
         chunks: active.chunks || [],
         trace: active.trace ?? null,
       };
@@ -1327,6 +1371,9 @@
       const view = appendTurn(turn.question, { scroll: false });
       view.record = turn;
       view.wrong = Boolean(turn.wrong);
+      view.log = turn.log || null;
+      view.vote = turn.vote || null;
+      paintVote(view);
       view.scope = turn.scope || "";
       view.query = turn.query || "";
       view.trace = turn.trace && typeof turn.trace === "object" && !Array.isArray(turn.trace) ? turn.trace : null;
@@ -1740,6 +1787,10 @@
       }
       if (event.type === "done") {
         if (!turn) return;
+        if (event.log) {
+          turn.log = event.log;
+          paintVote(turn);
+        }
         turn.answerEl.innerHTML = renderMarkdown(turn.md, { mermaid: "draw" });
         drawAnswer(turn.answerEl);
         commitActive();
