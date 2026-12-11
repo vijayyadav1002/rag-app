@@ -19,6 +19,7 @@ import subprocess
 import sys
 import os
 import threading
+import time
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
@@ -406,7 +407,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return self._json(
                 429,
                 {"error": {"message": "quota"}},
-                {"x-ratelimit-reset": str(int(gw.clock() + 3600)), "x-should-retry": "false"},
+                {"retry-after": gw.retry_after}
+                if gw.retry_after is not None
+                else {"x-ratelimit-reset": str(int(gw.clock() + 3600)), "x-should-retry": "false"},
             )
         if gw.chat_status in (401, 403):
             return self._json(gw.chat_status, {"error": {"message": "nope"}})
@@ -435,6 +438,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.seen: list = []
         self.exchanges = 0
         self.chat_status = 200
+        self.retry_after: str | None = None  # when set, 429 carries Retry-After and no x-should-retry
         self.clock = lambda: NOW
 
 
@@ -513,6 +517,27 @@ class GatewayTests(CopilotTestCase):
 
 
 
+    def test_429_retry_after_is_not_retried_and_fails_fast(self) -> None:
+        # No x-should-retry header: the SDK would retry by default and wait out
+        # Retry-After. Copilot must make one attempt and report the quota.
+        self.gw.chat_status = 429
+        self.gw.retry_after = "60"
+
+        start = time.monotonic()
+        with self.assertRaises(llm.LLMRateLimitError) as ctx:
+            llm.complete("sys", "hi")
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIn("Copilot rate limit hit; quota resets at", str(ctx.exception))
+        self.assertEqual(len(self.posts()), 1)
+
+        start = time.monotonic()
+        with self.assertRaises(llm.LLMRateLimitError) as ctx:
+            list(llm.stream("sys", "hi"))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIn("Copilot rate limit hit; quota resets at", str(ctx.exception))
+        self.assertEqual(len(self.posts()), 2)  # one more attempt, no retries
+
+
 # Runs one CLI entry point in a child process with retrieval stubbed to one
 # chunk, sentence_transformers stubbed (not needed here), and the Copilot token
 # endpoint pointed at the local fake gateway. No network beyond 127.0.0.1.
@@ -567,6 +592,22 @@ class NonStreamingRateLimitTests(CopilotTestCase):
                 self.assertIn("premium-request quota", result.stderr)
                 self.assertNotIn("Traceback", output)
                 self.assertNotIn("RateLimitError", output.replace("LLMRateLimitError", ""))
+
+    def test_429_retry_after_cli_prints_message_quickly(self) -> None:
+        self.gw.chat_status = 429
+        self.gw.retry_after = "60"
+        for script in ("cli.py", "generate.py"):
+            with self.subTest(script=script):
+                before = len([x for x in self.gw.seen if x[0] == "POST"])
+                start = time.monotonic()
+                result = self.run_cli(script)
+                elapsed = time.monotonic() - start
+                output = result.stdout + result.stderr
+                self.assertLess(elapsed, 5, output)
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("Generation failed: Copilot rate limit hit; quota resets at", result.stderr)
+                self.assertNotIn("Traceback", output)
+                self.assertEqual(len([x for x in self.gw.seen if x[0] == "POST"]) - before, 1)
 
     def test_success_still_prints_answer_and_exits_zero(self) -> None:
         self.gw.chat_status = 200

@@ -542,6 +542,9 @@ def _copilot_client(settings: Settings):
         api_key=session,
         base_url=settings.base_url,
         default_headers=_copilot_headers(integration_id),
+        # The SDK retries 429 by default and honors Retry-After, which can
+        # stall for minutes before the quota message. Fail on the first 429.
+        max_retries=0,
     )
 
 
