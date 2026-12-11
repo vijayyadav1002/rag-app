@@ -15,6 +15,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import os
 import threading
 import unittest
@@ -508,6 +510,71 @@ class GatewayTests(CopilotTestCase):
         client = llm._openai_client(s)
         self.assertEqual(client.api_key, "k")
         self.assertNotIn("Copilot-Integration-Id", dict(client.default_headers))
+
+
+
+# Runs one CLI entry point in a child process with retrieval stubbed to one
+# chunk, sentence_transformers stubbed (not needed here), and the Copilot token
+# endpoint pointed at the local fake gateway. No network beyond 127.0.0.1.
+CLI_DRIVER = r"""
+import runpy, sys, types
+from unittest import mock
+
+stub = types.ModuleType("sentence_transformers")
+stub.CrossEncoder = stub.SentenceTransformer = object
+sys.modules.setdefault("sentence_transformers", stub)
+
+import llm
+llm.COPILOT_TOKEN_URL = sys.argv[1] + "/copilot_internal/v2/token"
+import retrieve
+from retrieve import RetrievedChunk
+
+chunk = RetrievedChunk(chunk_id="c1", source_file="pto_policy.md", text="PTO is 15 days.", vector_score=0.9)
+retrieve.retrieve_explained = lambda *a, **k: ([chunk], {})
+script = sys.argv[2]
+sys.argv = [script, "How many days of PTO do I get per year?"]
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+@unittest.skipUnless(HAVE_OPENAI, "openai package not installed")
+class NonStreamingRateLimitTests(CopilotTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.gw = GatewayServer()
+        threading.Thread(target=self.gw.serve_forever, daemon=True).start()
+        self.addCleanup(self.gw.server_close)
+        self.addCleanup(self.gw.shutdown)
+        self.gw.clock = lambda: self.now
+
+    def run_cli(self, script: str) -> subprocess.CompletedProcess:
+        base = f"http://127.0.0.1:{self.gw.server_address[1]}"
+        env = dict(os.environ, LLM_PROVIDER="copilot", LLM_MODEL="gpt-6-luna", GH_TOKEN=PAT, LLM_BASE_URL=base)
+        here = os.path.dirname(os.path.abspath(__file__))
+        return subprocess.run(
+            [sys.executable, "-c", CLI_DRIVER, base, os.path.join(here, script)],
+            cwd=here, env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def test_429_shows_friendly_message_no_traceback_nonzero_exit(self) -> None:
+        self.gw.chat_status = 429
+        for script in ("cli.py", "generate.py"):
+            with self.subTest(script=script):
+                result = self.run_cli(script)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("Generation failed: Copilot rate limit hit; quota resets at", result.stderr)
+                self.assertIn("premium-request quota", result.stderr)
+                self.assertNotIn("Traceback", output)
+                self.assertNotIn("RateLimitError", output.replace("LLMRateLimitError", ""))
+
+    def test_success_still_prints_answer_and_exits_zero(self) -> None:
+        self.gw.chat_status = 200
+        for script in ("cli.py", "generate.py"):
+            with self.subTest(script=script):
+                result = self.run_cli(script)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("hello from copilot", result.stdout)
 
 
 if __name__ == "__main__":

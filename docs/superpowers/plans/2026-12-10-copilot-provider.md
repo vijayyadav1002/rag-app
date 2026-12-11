@@ -118,6 +118,7 @@ Copilot's chat completions endpoint supports SSE streaming in the same shape as 
 - [ ] Unset LLM_MODEL auto-selects from `/models`; set-but-missing LLM_MODEL warns to stderr
 - [ ] `.env.example` and README provider table updated; `python llm.py` prints provider=copilot, driver=copilot, resolved model
 - [ ] No changes to generate.py, retrieve.py, or server.py
+  - Note (Dec 10, 2026, approved after QA review): generate.py may change only to catch LLMRateLimitError in the non-streaming path. retrieve.py and server.py stay unchanged.
 - [ ] LEARNING.md entry on why Copilot needs a token exchange rather than a static key
 
 ## 7. Effort estimate

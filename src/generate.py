@@ -25,12 +25,13 @@ unchanged.
 """
 
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from threading import Event
 
 from library import _in_scope, empty_indexed_rows
-from llm import LLMConfigError, complete, load_settings, stream as llm_stream
+from llm import LLMConfigError, LLMRateLimitError, complete, load_settings, stream as llm_stream
 from retrieve import RetrievedChunk, prompt_excerpts, retrieve_explained
 
 PREVIEW_CHARS = 240
@@ -300,6 +301,11 @@ def answer(
         text = complete(SYSTEM_PROMPT, prompt)
     except LLMConfigError as exc:
         return str(exc), chunks
+    except LLMRateLimitError as exc:
+        # Same wording the streaming path sends as its error event. Exit
+        # non-zero so cli.py and `python generate.py` stop without a traceback.
+        print(f"Generation failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
     return text, chunks
 
 
@@ -384,7 +390,6 @@ def answer_stream(
 
 
 if __name__ == "__main__":
-    import sys
 
     q = " ".join(sys.argv[1:]) or "How many days of PTO do I get per year?"
     text, chunks = answer(q)
