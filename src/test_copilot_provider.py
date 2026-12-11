@@ -413,6 +413,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             )
         if gw.chat_status in (401, 403):
             return self._json(gw.chat_status, {"error": {"message": "nope"}})
+        if gw.chat_status == 400:
+            return self._json(
+                400,
+                {"error": {"message": "The requested model is not supported.", "code": "model_not_supported",
+                           "param": "model", "type": "invalid_request_error"}},
+            )
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -506,6 +512,35 @@ class GatewayTests(CopilotTestCase):
         self.assertIn("in 60 min", str(ctx.exception))
         with self.assertRaises(llm.LLMRateLimitError):
             list(llm.stream("sys", "hi"))
+
+    def test_400_model_not_supported_names_model_and_lists_models(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        self.gw.chat_status = 400
+        for call in (lambda: llm.complete("sys", "hi"), lambda: list(llm.stream("sys", "hi"))):
+            with self.subTest(call=call):
+                with self.assertRaises(llm.LLMConfigError) as ctx:
+                    call()
+                msg = str(ctx.exception)
+                self.assertIn("LLM_MODEL='gpt-6-luna'", msg)
+                self.assertIn("HTTP 400", msg)
+                self.assertIn("The requested model is not supported.", msg)
+                self.assertIn("Chat models from /models: gpt-6-luna, claude-sonnet-4.5", msg)
+                self.assertNotIn("text-embedding", msg)
+
+    def test_400_uses_cached_discovery_without_another_models_request(self) -> None:
+        self.gw.chat_status = 400
+        with self.assertRaises(llm.LLMConfigError):
+            llm.complete("sys", "hi")
+        models_gets = [x for x in self.gw.seen if x[0] == "GET" and x[1] == "/models"]
+        self.assertEqual(len(models_gets), 1)  # the one made while building the client
+
+    def test_400_without_cached_list_just_names_the_model(self) -> None:
+        settings = llm.load_settings()
+        with mock.patch.object(llm, "_copilot_models", side_effect=llm.LLMConfigError("down")):
+            err = llm._copilot_bad_request_error(Exception("bad"), settings)
+        self.assertIsInstance(err, llm.LLMConfigError)
+        self.assertIn(f"LLM_MODEL={settings.model!r}", str(err))
+        self.assertNotIn("Chat models from /models", str(err))
 
     def test_gateway_401_names_scope_and_drops_cached_session(self) -> None:
         llm.complete("sys", "warm")
@@ -616,6 +651,21 @@ class NonStreamingRateLimitTests(CopilotTestCase):
                 self.assertIn("Generation failed: Copilot rate limit hit; quota resets at", result.stderr)
                 self.assertNotIn("Traceback", output)
                 self.assertEqual(len([x for x in self.gw.seen if x[0] == "POST"]) - before, 1)
+
+    def test_400_cli_prints_clear_message_without_traceback(self) -> None:
+        self.gw.chat_status = 400
+        for script in ("cli.py", "generate.py"):
+            with self.subTest(script=script):
+                result = self.run_cli(script)
+                output = result.stdout + result.stderr
+                self.assertIn("LLM_MODEL='gpt-6-luna'", output)
+                self.assertIn("Chat models from /models: gpt-6-luna, claude-sonnet-4.5", output)
+                self.assertNotIn("Traceback", output)
+                self.assertNotIn("BadRequestError", output)
+                # Exit code is 0 because generate.answer() returns LLMConfigError
+                # text as the answer. Whether the CLI should exit non-zero for
+                # config errors (same as the 401 case) is pending Vijay's decision.
+                self.assertEqual(result.returncode, 0, output)
 
     def test_success_still_prints_answer_and_exits_zero(self) -> None:
         self.gw.chat_status = 200

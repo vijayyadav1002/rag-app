@@ -563,7 +563,40 @@ def _copilot_map_error(exc: Exception, settings: Settings) -> Exception | None:
         with _COPILOT_LOCK:  # next call re-exchanges instead of reusing a bad token
             _COPILOT_SESSIONS.pop(settings.api_key, None)
         return _copilot_scope_error(exc.status_code, "model request")
+    if isinstance(exc, openai.BadRequestError):
+        return _copilot_bad_request_error(exc, settings)
     return None
+
+
+def _copilot_cached_chat_ids(settings: Settings) -> list[str] | None:
+    """Chat ids from the cached /models result, or None. Never makes a request."""
+    wanted = (os.environ.get("COPILOT_INTEGRATION_ID") or "").strip()
+    cached = _COPILOT_CATALOG.get((settings.base_url or "", settings.api_key, wanted))
+    return cached[1] if cached else None
+
+
+def _copilot_bad_request_error(exc: Exception, settings: Settings) -> LLMConfigError:
+    """400 from chat, e.g. model_not_supported: name the model and list the catalog."""
+    body = getattr(exc, "body", None)
+    detail = ""
+    if isinstance(body, dict):
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        detail = str(err.get("message") or err.get("code") or "").strip()
+    detail = detail or str(getattr(exc, "message", "") or "").strip()
+    msg = f"Copilot rejected the request for LLM_MODEL={settings.model!r} (HTTP 400)"
+    msg += f": {detail}" if detail else "."
+    if detail and not msg.endswith("."):
+        msg += "."
+    ids = _copilot_cached_chat_ids(settings)
+    if ids is None:
+        try:
+            ids = _copilot_models(settings)
+        except Exception:
+            ids = None  # listing failed; just name the model
+    if ids:
+        msg += f" Chat models from /models: {', '.join(ids)}."
+    msg += " Set LLM_MODEL to one of the listed chat models." if ids else " Check LLM_MODEL."
+    return LLMConfigError(msg)
 
 
 def _copilot_complete(settings: Settings, system: str, user: str, max_tokens: int) -> str:
