@@ -75,9 +75,16 @@ after a token exchange).
 
 **Copilot notes.** `GH_TOKEN` must carry the `copilot` scope (or be a device-flow
 OAuth token) on an account with a Copilot plan. `llm.py` swaps it for a ~30 minute
-session token and refreshes it 5 minutes early. Set `LLM_MODEL=gpt-6-luna`
+session token and refreshes it 5 minutes early. The token is read from `GH_TOKEN`,
+then `COPILOT_TOKEN`, then `LLM_API_KEY`, so a `GH_TOKEN` set for something else
+(for example `gh` or git) takes precedence over `COPILOT_TOKEN`; unset `GH_TOKEN`
+or point it at your Copilot token if `COPILOT_TOKEN` seems to be ignored.
+Set `LLM_MODEL=gpt-6-luna`
 (recommended); leave it unset to auto-pick the first chat-capable model from
-`GET /models`. A set-but-unlisted model only warns on stderr. Usage counts against
+`GET /models`. A set-but-unlisted model only warns on stderr.
+When `LLM_MODEL` is unset, `load_settings` calls Copilot's `/models` to pick one,
+which adds a short network stall at startup; set `LLM_MODEL=gpt-6-luna` to skip it.
+Usage counts against
 the Copilot premium-request quota, not an API balance, and a 429 says when the quota
 resets. There is no fallback to another provider. Community proxies (copilot-api and
 similar) are an alternative if you hit limits this path cannot solve.
