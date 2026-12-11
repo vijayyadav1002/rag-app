@@ -9,15 +9,24 @@ Two wire formats, not a catalog of SDKs:
 - anthropic — Anthropic Messages API
 - openai    — Chat Completions (OpenAI, Ollama, vLLM, LM Studio, Groq,
               OpenRouter, xAI, …). LLM_BASE_URL points at any of them.
+
+GitHub Copilot ("copilot") rides the openai wire format but needs a token
+exchange and two custom headers first. That lives here, not in generate.py.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
@@ -59,7 +68,30 @@ PROVIDERS = {
         "default_model": "grok-4.5",
         "default_key": None,
     },
+    "copilot": {
+        "driver": "copilot",  # openai wire format, but token exchange + headers
+        "base_url": "https://api.githubcopilot.com",
+        "key_envs": ("GH_TOKEN", "COPILOT_TOKEN", "LLM_API_KEY"),
+        # None: the catalog depends on the account and plan. Resolved from
+        # GET /models when LLM_MODEL is unset. Documented pick: gpt-6-luna.
+        "default_model": None,
+        "default_key": None,
+    },
 }
+
+COPILOT_TOKEN_URL = "https://api.github.com/copilot_internal/v2/token"
+COPILOT_API_VERSION = "2022-11-28"  # GitHub REST API, token exchange
+# Copilot gateway (/models, chat). It rejects 2022-11-28 with
+# 400 "invalid apiVersion"; 2025-04-01 is what current Copilot clients send.
+COPILOT_GATEWAY_API_VERSION = "2025-04-01"
+COPILOT_INTEGRATION_ID = "vscode-chat"
+# Session tokens live ~30 min. Re-exchange 5 min before expires_at.
+COPILOT_REFRESH_MARGIN = 300
+COPILOT_RECOMMENDED_MODEL = "gpt-6-luna"
+COPILOT_QUOTA_NOTE = (
+    "Copilot usage counts against your GitHub Copilot premium-request quota, "
+    "not an API key balance."
+)
 
 
 class LLMConfigError(Exception):
@@ -68,6 +100,10 @@ class LLMConfigError(Exception):
 
 class LLMTruncatedError(Exception):
     """The model stopped because it hit max_tokens."""
+
+
+class LLMRateLimitError(Exception):
+    """Copilot returned 429. The message says when the quota resets."""
 
 
 @dataclass(frozen=True)
@@ -90,7 +126,7 @@ def load_settings() -> Settings:
             raw = "anthropic"
         else:
             raise LLMConfigError(
-                "Set LLM_PROVIDER to anthropic, openai, ollama, or xai "
+                "Set LLM_PROVIDER to anthropic, openai, ollama, xai, or copilot "
                 "(or set ANTHROPIC_API_KEY to keep the previous default)."
             )
     if raw not in PROVIDERS:
@@ -98,8 +134,8 @@ def load_settings() -> Settings:
         raise LLMConfigError(f"Unknown LLM_PROVIDER={raw!r}. Use one of: {known}.")
 
     spec = PROVIDERS[raw]
-    model = (os.environ.get("LLM_MODEL") or spec["default_model"]).strip()
-    if not model:
+    model = (os.environ.get("LLM_MODEL") or spec["default_model"] or "").strip()
+    if not model and spec["default_model"] is not None:
         raise LLMConfigError("LLM_MODEL is empty.")
 
     api_key = ""
@@ -114,6 +150,10 @@ def load_settings() -> Settings:
         raise LLMConfigError(f"No API key set. Export {needed}.")
 
     base_url = (os.environ.get("LLM_BASE_URL") or "").strip() or spec["base_url"]
+    if not model:  # copilot: pick the first chat-capable model from /models
+        model = _copilot_pick_model(
+            Settings(raw, spec["driver"], "", api_key, base_url)
+        )
     return Settings(
         provider=raw,
         driver=spec["driver"],
@@ -130,7 +170,12 @@ def warn_model_mismatch() -> None:
     """
     try:
         settings = load_settings()
-    except LLMConfigError:
+    except LLMConfigError as exc:
+        if (os.environ.get("LLM_PROVIDER") or "").strip().lower() == "copilot":
+            print(f"copilot: {exc}", file=sys.stderr)
+        return
+    if settings.provider == "copilot":
+        _copilot_startup(settings)
         return
     if settings.provider != "ollama":
         return
@@ -163,6 +208,8 @@ def complete(system: str, user: str, max_tokens: int | None = None) -> str:
     limit = MAX_TOKENS if max_tokens is None else max_tokens
     if settings.driver == "anthropic":
         return _anthropic_complete(settings, system, user, limit)
+    if settings.driver == "copilot":
+        return _copilot_complete(settings, system, user, limit)
     return _openai_complete(settings, system, user, limit)
 
 
@@ -172,6 +219,9 @@ def stream(
     settings = load_settings()
     if settings.driver == "anthropic":
         yield from _anthropic_stream(settings, system, user, cancel)
+        return
+    if settings.driver == "copilot":
+        yield from _copilot_stream(settings, system, user, cancel)
         return
     yield from _openai_stream(settings, system, user, cancel)
 
@@ -186,6 +236,8 @@ def _anthropic_client(settings: Settings):
 
 
 def _openai_client(settings: Settings):
+    if settings.driver == "copilot":
+        return _copilot_client(settings)
     from openai import OpenAI
 
     return OpenAI(api_key=settings.api_key, base_url=settings.base_url)
@@ -255,6 +307,347 @@ def _openai_stream(
             yield text
 
 
+# --- GitHub Copilot -------------------------------------------------------
+# The GitHub token (PAT or OAuth) is NOT the model credential. It is traded
+# for a ~30 min session token that authenticates api.githubcopilot.com.
+# _openai_complete / _openai_stream are reused as-is; _openai_client hands
+# them the Copilot client when settings.driver == "copilot".
+
+_COPILOT_LOCK = threading.Lock()  # guards _COPILOT_SESSIONS + the exchange
+_COPILOT_SESSIONS: dict[str, tuple[str, float]] = {}  # gh token -> (session, expires_at)
+_COPILOT_MODELS_LOCK = threading.Lock()  # lock order: models, then session
+_COPILOT_CATALOG: dict[tuple[str, str, str], tuple[str, list[str]]] = {}
+
+
+class _CopilotHTTPError(Exception):
+    def __init__(self, code: int, headers) -> None:
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self.headers = headers
+
+
+def _copilot_scope_error(code: int, where: str) -> LLMConfigError:
+    return LLMConfigError(
+        f"GitHub rejected the token for Copilot ({where}, HTTP {code}). "
+        "The token needs the `copilot` scope (or be an OAuth token from the "
+        "Copilot device flow), and the account needs an active Copilot plan. "
+        "Set GH_TOKEN (or COPILOT_TOKEN / LLM_API_KEY) to such a token."
+    )
+
+
+def _copilot_reset_text(headers) -> str:
+    """'quota resets at <UTC time> (in N min)' from x-ratelimit-reset, or ''."""
+    raw = (headers.get("x-ratelimit-reset") if headers else None) or ""
+    raw = str(raw).strip()
+    now = time.time()
+    when: float | None = None
+    try:
+        value = float(raw)
+        if value > 1e12:  # epoch milliseconds
+            value /= 1000
+        when = value if value > 1e9 else now + value  # epoch s, else seconds from now
+    except ValueError:
+        if raw:
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                when = (
+                    parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+                ).timestamp()
+            except ValueError:
+                when = None
+    if when is None:
+        retry = str((headers.get("retry-after") if headers else None) or "").strip()
+        if retry.isdigit():
+            when = now + int(retry)
+    if when is None:
+        return ""
+    stamp = datetime.fromtimestamp(when, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    minutes = max(0, int((when - now + 59) // 60))
+    return f"quota resets at {stamp} (in {minutes} min)"
+
+
+def _copilot_rate_limit_error(headers) -> LLMRateLimitError:
+    reset = _copilot_reset_text(headers)
+    detail = reset or "GitHub did not say when the quota resets"
+    return LLMRateLimitError(f"Copilot rate limit hit; {detail}. {COPILOT_QUOTA_NOTE}")
+
+
+def _copilot_get(url: str, headers: dict[str, str], where: str) -> dict:
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise _CopilotHTTPError(exc.code, exc.headers) from None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise LLMConfigError(f"Copilot {where} failed: {exc}") from None
+    if not isinstance(payload, dict):
+        raise LLMConfigError(f"Copilot {where} returned an unexpected body.")
+    return payload
+
+
+def _copilot_exchange(github_token: str) -> tuple[str, float]:
+    """GitHub token -> (session token, expires_at epoch seconds). One GET."""
+    try:
+        payload = _copilot_get(
+            COPILOT_TOKEN_URL,
+            {
+                "Authorization": f"Bearer {github_token}",
+                "X-GitHub-Api-Version": COPILOT_API_VERSION,
+                "Accept": "application/json",
+                "User-Agent": "rag-app",
+            },
+            "token exchange",
+        )
+    except _CopilotHTTPError as exc:
+        if exc.code in (401, 403):
+            raise _copilot_scope_error(exc.code, "token exchange") from None
+        if exc.code == 429:
+            raise _copilot_rate_limit_error(exc.headers) from None
+        raise LLMConfigError(
+            f"Copilot token exchange failed: HTTP {exc.code}. Check that the "
+            "account has a Copilot plan and the token type is accepted."
+        ) from None
+    token = payload.get("token")
+    expires_at = payload.get("expires_at")
+    if not isinstance(token, str) or not token or isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        raise LLMConfigError("Copilot token exchange returned no token/expires_at.")
+    return token, float(expires_at)
+
+
+def _copilot_session(github_token: str) -> str:
+    """Cached session token. Exchanges once, again 5 min before expiry."""
+    with _COPILOT_LOCK:
+        cached = _COPILOT_SESSIONS.get(github_token)
+        if cached and time.time() < cached[1] - COPILOT_REFRESH_MARGIN:
+            return cached[0]
+        session, expires_at = _copilot_exchange(github_token)
+        _COPILOT_SESSIONS[github_token] = (session, expires_at)
+        until = datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%H:%M UTC")
+        print(f"copilot: exchanged session token (valid until {until})", file=sys.stderr)
+        return session
+
+
+def _copilot_headers(integration_id: str) -> dict[str, str]:
+    return {
+        "Copilot-Integration-Id": integration_id,
+        "X-GitHub-Api-Version": COPILOT_GATEWAY_API_VERSION,
+    }
+
+
+def _copilot_chat_ids(payload: dict) -> list[str]:
+    """Chat-capable ids only. Embedding-only entries have capabilities.type != chat."""
+    ids: list[str] = []
+    for item in payload.get("data") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        caps = item.get("capabilities")
+        if isinstance(caps, dict) and caps.get("type") == "chat" and item["id"] not in ids:
+            ids.append(item["id"])
+    return ids
+
+
+def _copilot_resolve(settings: Settings) -> tuple[str, list[str]]:
+    """(integration id, chat model ids). One GET /models per process per key.
+
+    COPILOT_INTEGRATION_ID may name a custom id. If the gateway rejects it,
+    warn and use vscode-chat. Unset means vscode-chat with no probing.
+    """
+    wanted = (os.environ.get("COPILOT_INTEGRATION_ID") or "").strip()
+    candidates = [wanted, COPILOT_INTEGRATION_ID] if wanted and wanted != COPILOT_INTEGRATION_ID else [COPILOT_INTEGRATION_ID]
+    key = (settings.base_url or "", settings.api_key, wanted)
+    with _COPILOT_MODELS_LOCK:
+        if key in _COPILOT_CATALOG:
+            return _COPILOT_CATALOG[key]
+        base = (settings.base_url or "").rstrip("/")
+        for index, integration_id in enumerate(candidates):
+            last = index == len(candidates) - 1
+            session = _copilot_session(settings.api_key)
+            try:
+                payload = _copilot_get(
+                    f"{base}/models",
+                    {
+                        "Authorization": f"Bearer {session}",
+                        "Accept": "application/json",
+                        "User-Agent": "rag-app",
+                        **_copilot_headers(integration_id),
+                    },
+                    "model discovery",
+                )
+            except _CopilotHTTPError as exc:
+                if exc.code == 429:
+                    raise _copilot_rate_limit_error(exc.headers) from None
+                if exc.code == 401:
+                    with _COPILOT_LOCK:
+                        _COPILOT_SESSIONS.pop(settings.api_key, None)
+                if not last and exc.code != 401:
+                    print(
+                        f"copilot: Copilot-Integration-Id {integration_id!r} was rejected "
+                        f"(HTTP {exc.code}); falling back to {COPILOT_INTEGRATION_ID!r}.",
+                        file=sys.stderr,
+                    )
+                    continue
+                if exc.code in (401, 403):
+                    raise _copilot_scope_error(exc.code, "model discovery") from None
+                raise LLMConfigError(f"Copilot model discovery failed: HTTP {exc.code}.") from None
+            ids = _copilot_chat_ids(payload)
+            _COPILOT_CATALOG[key] = (integration_id, ids)
+            print(
+                f"copilot: chat models: {', '.join(ids) or '(none)'}. "
+                f"Set LLM_MODEL={COPILOT_RECOMMENDED_MODEL} (recommended) to pin one.",
+                file=sys.stderr,
+            )
+            return _COPILOT_CATALOG[key]
+    raise LLMConfigError("Copilot model discovery failed.")  # unreachable
+
+
+def _copilot_models(settings: Settings) -> list[str]:
+    return _copilot_resolve(settings)[1]
+
+
+def _copilot_pick_model(settings: Settings) -> str:
+    models = _copilot_models(settings)
+    if not models:
+        raise LLMConfigError(
+            "Copilot lists no chat-capable models for this account. "
+            f"Set LLM_MODEL (recommended: {COPILOT_RECOMMENDED_MODEL})."
+        )
+    return models[0]
+
+
+def _copilot_startup(settings: Settings) -> None:
+    """Startup lines: quota note, and a warning when LLM_MODEL is not served."""
+    print(f"copilot: {COPILOT_QUOTA_NOTE}", file=sys.stderr)
+    if not (os.environ.get("LLM_MODEL") or "").strip():
+        return  # model came from /models, so it is served by definition
+    try:
+        ids = _copilot_models(settings)
+    except LLMConfigError as exc:
+        # A bad/expired token or a failed exchange is a real config problem.
+        # Report it now with the same message the first request would raise.
+        print(f"copilot: {exc}", file=sys.stderr)
+        return
+    except Exception:
+        return  # advisory only; the first real call reports the failure
+    if ids and settings.model not in ids:
+        print(
+            f"LLM_MODEL={settings.model!r} is not in the Copilot catalog. "
+            f"Chat models: {', '.join(ids)}",
+            file=sys.stderr,
+        )
+
+
+def _copilot_client(settings: Settings):
+    integration_id, _ids = _copilot_resolve(settings)
+    session = _copilot_session(settings.api_key)
+    from openai import OpenAI
+
+    return OpenAI(
+        api_key=session,
+        base_url=settings.base_url,
+        default_headers=_copilot_headers(integration_id),
+        # The SDK retries 429 by default and honors Retry-After, which can
+        # stall for minutes before the quota message. Fail on the first 429.
+        max_retries=0,
+    )
+
+
+def _copilot_map_error(exc: Exception, settings: Settings) -> Exception | None:
+    """Turn SDK errors into messages a person can act on. None = leave as is."""
+    if isinstance(exc, (LLMConfigError, LLMRateLimitError)):
+        return None  # already a readable message from the exchange/discovery step
+    import openai
+
+    if isinstance(exc, openai.RateLimitError):
+        return _copilot_rate_limit_error(getattr(exc.response, "headers", None))
+    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        with _COPILOT_LOCK:  # next call re-exchanges instead of reusing a bad token
+            _COPILOT_SESSIONS.pop(settings.api_key, None)
+        return _copilot_scope_error(exc.status_code, "model request")
+    if isinstance(exc, openai.BadRequestError):
+        return _copilot_bad_request_error(exc, settings)
+    return None
+
+
+def _copilot_cached_chat_ids(settings: Settings) -> list[str] | None:
+    """Chat ids from the cached /models result, or None. Never makes a request."""
+    wanted = (os.environ.get("COPILOT_INTEGRATION_ID") or "").strip()
+    cached = _COPILOT_CATALOG.get((settings.base_url or "", settings.api_key, wanted))
+    return cached[1] if cached else None
+
+
+_COPILOT_MODEL_ERROR_CODES = {"model_not_supported", "model_not_found"}
+# "model ... unsupported/unknown/not found/does not exist", or the reverse order.
+_COPILOT_MODEL_ERROR_TEXT = re.compile(
+    r"model.{0,60}\b(not supported|unsupported|unknown|not found|does not exist|invalid)\b"
+    r"|\b(unknown|unsupported|invalid)\b.{0,20}model",
+    re.IGNORECASE,
+)
+
+
+def _copilot_is_model_error(code: str, message: str) -> bool:
+    code = code.lower()
+    if code in _COPILOT_MODEL_ERROR_CODES:
+        return True
+    if code:  # any other explicit code (e.g. context_length_exceeded) is not about the model choice
+        return False
+    return bool(_COPILOT_MODEL_ERROR_TEXT.search(message))
+
+
+def _copilot_bad_request_error(exc: Exception, settings: Settings) -> LLMConfigError:
+    """400 from chat. Model advice only when the error is about the model."""
+    body = getattr(exc, "body", None)
+    code = message = ""
+    if isinstance(body, dict):
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        code = str(err.get("code") or "").strip()
+        message = str(err.get("message") or "").strip()
+    message = message or str(getattr(exc, "message", "") or "").strip() or str(exc).strip()
+    detail = message or code
+    reason = f": {detail}" if detail else ""
+    if reason and not reason.endswith("."):
+        reason += "."
+
+    if not _copilot_is_model_error(code, message):
+        return LLMConfigError(f"Copilot rejected the request (HTTP 400){reason or '.'}")
+
+    msg = f"Copilot rejected the request for LLM_MODEL={settings.model!r} (HTTP 400){reason or '.'}"
+    ids = _copilot_cached_chat_ids(settings)
+    if ids is None:
+        try:
+            ids = _copilot_models(settings)
+        except Exception:
+            ids = None  # listing failed; just name the model
+    others = [i for i in ids or [] if i != settings.model]
+    if others:
+        msg += f" Chat models from /models: {', '.join(others)}. Set LLM_MODEL to one of the listed chat models."
+    else:
+        msg += " Check LLM_MODEL."
+    return LLMConfigError(msg)
+
+
+def _copilot_complete(settings: Settings, system: str, user: str, max_tokens: int) -> str:
+    try:
+        return _openai_complete(settings, system, user, max_tokens)
+    except Exception as exc:
+        mapped = _copilot_map_error(exc, settings)
+        if mapped is None:
+            raise
+        raise mapped from exc
+
+
+def _copilot_stream(
+    settings: Settings, system: str, user: str, cancel: Event | None
+) -> Iterator[str]:
+    try:
+        yield from _openai_stream(settings, system, user, cancel)
+    except Exception as exc:
+        mapped = _copilot_map_error(exc, settings)
+        if mapped is None:
+            raise
+        raise mapped from exc
+
+
 if __name__ == "__main__":
     try:
         s = load_settings()
@@ -264,3 +657,5 @@ if __name__ == "__main__":
     print(f"provider={s.provider} driver={s.driver} model={s.model}")
     print(f"base_url={s.base_url or '(sdk default)'}")
     print(f"api_key_set={'yes' if s.api_key else 'no'}")
+    if s.provider == "copilot":
+        warn_model_mismatch()

@@ -62,7 +62,8 @@ cp .env.example .env
 Retrieval (Nomic + FAISS + BM25 + rerank) always runs on your machine. Only the
 final write-the-answer step calls an LLM. `llm.py` supports two HTTP
 shapes: Anthropic Messages, and OpenAI Chat Completions (used by Ollama,
-LM Studio, vLLM, Groq, OpenRouter, xAI, OpenAI itself).
+LM Studio, vLLM, Groq, OpenRouter, xAI, OpenAI itself, and GitHub Copilot
+after a token exchange).
 
 | `LLM_PROVIDER` | Driver | Default model | Key | Default base URL |
 |----------------|--------|---------------|-----|------------------|
@@ -70,6 +71,23 @@ LM Studio, vLLM, Groq, OpenRouter, xAI, OpenAI itself).
 | `openai` | Chat Completions | `gpt-4o-mini` | `OPENAI_API_KEY` or `LLM_API_KEY` | `https://api.openai.com/v1` |
 | `ollama` | Chat Completions | `llama3.2` | optional (`ollama` dummy) | `http://127.0.0.1:11434/v1` |
 | `xai` | Chat Completions | `grok-4.5` | `XAI_API_KEY` or `LLM_API_KEY` | `https://api.x.ai/v1` |
+| `copilot` | Chat Completions via token exchange | none: recommended `gpt-6-luna`, else first chat model from `/models` | `GH_TOKEN`, `COPILOT_TOKEN`, or `LLM_API_KEY` | `https://api.githubcopilot.com` |
+
+**Copilot notes.** `GH_TOKEN` must carry the `copilot` scope (or be a device-flow
+OAuth token) on an account with a Copilot plan. `llm.py` swaps it for a ~30 minute
+session token and refreshes it 5 minutes early. The token is read from `GH_TOKEN`,
+then `COPILOT_TOKEN`, then `LLM_API_KEY`, so a `GH_TOKEN` set for something else
+(for example `gh` or git) takes precedence over `COPILOT_TOKEN`; unset `GH_TOKEN`
+or point it at your Copilot token if `COPILOT_TOKEN` seems to be ignored.
+Set `LLM_MODEL=gpt-6-luna`
+(recommended); leave it unset to auto-pick the first chat-capable model from
+`GET /models`. A set-but-unlisted model only warns on stderr.
+When `LLM_MODEL` is unset, `load_settings` calls Copilot's `/models` to pick one,
+which adds a short network stall at startup; set `LLM_MODEL=gpt-6-luna` to skip it.
+Usage counts against
+the Copilot premium-request quota, not an API balance, and a 429 says when the quota
+resets. There is no fallback to another provider. Community proxies (copilot-api and
+similar) are an alternative if you hit limits this path cannot solve.
 
 Copy `.env.example` to `.env` and uncomment one provider block. `.env` is
 gitignored. `llm.py`, `chunk.py`, `server.py`, and `auth.py` load it
