@@ -482,6 +482,14 @@ class GatewayTests(CopilotTestCase):
     def test_stream_yields_chunks(self) -> None:
         self.assertEqual(list(llm.stream("sys", "hi")), ["one ", "two ", "three"])
 
+    def test_streaming_chat_request_sends_gateway_api_version(self) -> None:
+        list(llm.stream("sys", "hi"))
+        posts = self.posts()
+        self.assertEqual(len(posts), 1)
+        headers = {k.lower(): v for k, v in posts[0][2].items()}
+        self.assertEqual(headers["x-github-api-version"], "2025-04-01")
+        self.assertEqual(headers["copilot-integration-id"], "vscode-chat")
+
     def test_stream_honors_cancel(self) -> None:
         cancel = threading.Event()
         got = []
