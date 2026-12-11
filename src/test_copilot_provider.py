@@ -71,6 +71,7 @@ MODELS = {
 class CopilotTestCase(unittest.TestCase):
     def setUp(self) -> None:
         llm._COPILOT_SESSIONS.clear()
+        llm._COPILOT_DIRECT.clear()
         llm._COPILOT_CATALOG.clear()
         env = {
             "LLM_PROVIDER": "copilot",
@@ -182,6 +183,62 @@ class TokenExchangeTests(CopilotTestCase):
         self.assertIn("quota resets at", str(ctx.exception))
         self.assertIn("in 10 min", str(ctx.exception))
 
+    def test_exchange_403_uses_the_github_token_on_the_account_host(self) -> None:
+        calls: list[str] = []
+
+        def urlopen(request, timeout=None):
+            calls.append(request.full_url)
+            if request.full_url == llm.COPILOT_TOKEN_URL:
+                raise http_error(403)
+            if request.full_url == llm.COPILOT_USER_URL:
+                return FakeResponse({
+                    "copilot_plan": "individual",
+                    "endpoints": {"api": "https://api.individual.githubcopilot.com"},
+                })
+            if request.full_url == "https://api.individual.githubcopilot.com/models":
+                self.assertEqual(request.get_header("Authorization"), f"Bearer {PAT}")
+                return FakeResponse(MODELS)
+            raise AssertionError(request.full_url)
+
+        err = io.StringIO()
+        settings = llm.Settings("copilot", "copilot", "gpt-6-luna", PAT, "https://api.githubcopilot.com")
+        with mock.patch("urllib.request.urlopen", urlopen), contextlib.redirect_stderr(err):
+            bearer, base = llm._copilot_bearer(settings)
+            again, again_base = llm._copilot_bearer(settings)
+            integration, ids = llm._copilot_resolve(settings)
+        self.assertEqual(bearer, PAT)
+        self.assertEqual(again, PAT)
+        self.assertEqual(base, "https://api.individual.githubcopilot.com")
+        self.assertEqual(again_base, base)
+        self.assertEqual(integration, "vscode-chat")
+        self.assertEqual(ids, ["gpt-6-luna", "claude-sonnet-4.5"])
+        self.assertEqual(calls.count(llm.COPILOT_TOKEN_URL), 1)
+        self.assertEqual(calls.count(llm.COPILOT_USER_URL), 1)
+        self.assertIn("using the GitHub token directly", err.getvalue())
+        self.assertNotIn(PAT, err.getvalue())
+        if HAVE_OPENAI:
+            client = llm._copilot_client(settings)
+            self.assertEqual(client.api_key, PAT)
+            self.assertIn("api.individual.githubcopilot.com", str(client.base_url))
+
+    def test_classic_pat_names_the_token_type_and_does_not_call_the_model_host(self) -> None:
+        token = "ghp_not-a-real-token"
+        calls: list[str] = []
+
+        def urlopen(request, timeout=None):
+            calls.append(request.full_url)
+            if request.full_url == llm.COPILOT_TOKEN_URL:
+                raise http_error(404)
+            raise AssertionError(request.full_url)
+
+        settings = llm.Settings("copilot", "copilot", "m", token, "https://api.githubcopilot.com")
+        with mock.patch("urllib.request.urlopen", urlopen):
+            with self.assertRaises(llm.LLMConfigError) as ctx:
+                llm._copilot_bearer(settings)
+        self.assertIn("ghp_", str(ctx.exception))
+        self.assertNotIn(token, str(ctx.exception))
+        self.assertEqual(calls, [llm.COPILOT_TOKEN_URL])
+
 
 class QuotaMessageTests(CopilotTestCase):
     def test_epoch_seconds(self) -> None:
@@ -221,6 +278,15 @@ class ModelDiscoveryTests(CopilotTestCase):
 
     def test_only_chat_capable_models_are_kept(self) -> None:
         self.assertEqual(llm._copilot_chat_ids(MODELS), ["gpt-6-luna", "claude-sonnet-4.5"])
+
+    def test_responses_only_models_are_left_out_of_chat_ids(self) -> None:
+        payload = {"data": [
+            {"id": "gpt-6-luna", "capabilities": {"type": "chat"}, "supported_endpoints": ["/responses"]},
+            {"id": "gpt-4o", "capabilities": {"type": "chat"}},
+            {"id": "kimi", "capabilities": {"type": "chat"}, "supported_endpoints": ["/chat/completions", "/v1/messages"]},
+            {"id": "embed", "capabilities": {"type": "embeddings"}, "supported_endpoints": ["/embeddings"]},
+        ]}
+        self.assertEqual(llm._copilot_chat_ids(payload), ["gpt-4o", "kimi"])
 
     def test_unset_llm_model_auto_selects_first_chat_model(self) -> None:
         calls: list = []
@@ -292,10 +358,12 @@ class ModelDiscoveryTests(CopilotTestCase):
                     text = err.getvalue()
                     self.assertIn(f"GitHub rejected the token for Copilot ({where}, HTTP {code})", text)
                     self.assertIn("`copilot` scope", text)
-                    # No fallback: only the Copilot endpoints were contacted.
+                    # No other provider. A refused exchange may also read the account record.
                     for request in calls:
                         self.assertTrue(
-                            request.full_url == llm.COPILOT_TOKEN_URL or request.full_url.endswith("/models"),
+                            request.full_url == llm.COPILOT_TOKEN_URL
+                            or request.full_url == llm.COPILOT_USER_URL
+                            or request.full_url.endswith("/models"),
                             request.full_url,
                         )
 

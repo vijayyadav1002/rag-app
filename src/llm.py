@@ -10,8 +10,11 @@ Two wire formats, not a catalog of SDKs:
 - openai    — Chat Completions (OpenAI, Ollama, vLLM, LM Studio, Groq,
               OpenRouter, xAI, …). LLM_BASE_URL points at any of them.
 
-GitHub Copilot ("copilot") rides the openai wire format but needs a token
-exchange and two custom headers first. That lives here, not in generate.py.
+GitHub Copilot ("copilot") rides the openai wire format. A GitHub token is
+exchanged for a short session token when GitHub allows it. Individual plans
+and GitHub CLI OAuth tokens (gho_) are rejected by that exchange; those use
+the token itself against the host named on the Copilot account. That lives
+here, not in generate.py.
 """
 
 from __future__ import annotations
@@ -80,6 +83,7 @@ PROVIDERS = {
 }
 
 COPILOT_TOKEN_URL = "https://api.github.com/copilot_internal/v2/token"
+COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
 COPILOT_API_VERSION = "2022-11-28"  # GitHub REST API, token exchange
 # Copilot gateway (/models, chat). It rejects 2022-11-28 with
 # 400 "invalid apiVersion"; 2025-04-01 is what current Copilot clients send.
@@ -308,13 +312,17 @@ def _openai_stream(
 
 
 # --- GitHub Copilot -------------------------------------------------------
-# The GitHub token (PAT or OAuth) is NOT the model credential. It is traded
-# for a ~30 min session token that authenticates api.githubcopilot.com.
+# Two credentials. When the exchange works, the GitHub token is traded for a
+# ~30 min session token. GitHub CLI OAuth tokens (gho_) are refused there
+# (HTTP 403) and classic PATs (ghp_) are refused by the model host. Individual
+# plans then take the GitHub token itself to endpoints.api from
+# /copilot_internal/user (https://api.individual.githubcopilot.com).
 # _openai_complete / _openai_stream are reused as-is; _openai_client hands
 # them the Copilot client when settings.driver == "copilot".
 
-_COPILOT_LOCK = threading.Lock()  # guards _COPILOT_SESSIONS + the exchange
+_COPILOT_LOCK = threading.Lock()  # guards sessions, the direct-token cache, and the exchange
 _COPILOT_SESSIONS: dict[str, tuple[str, float]] = {}  # gh token -> (session, expires_at)
+_COPILOT_DIRECT: dict[str, str] = {}  # gh token -> api base, when the raw token is the bearer
 _COPILOT_MODELS_LOCK = threading.Lock()  # lock order: models, then session
 _COPILOT_CATALOG: dict[tuple[str, str, str], tuple[str, list[str]]] = {}
 
@@ -428,6 +436,78 @@ def _copilot_session(github_token: str) -> str:
         return session
 
 
+def _copilot_account(github_token: str) -> dict | None:
+    """Plan record from /copilot_internal/user, or None when GitHub refuses it."""
+    try:
+        payload = _copilot_get(
+            COPILOT_USER_URL,
+            {
+                "Authorization": f"Bearer {github_token}",
+                "Accept": "application/json",
+                "User-Agent": "rag-app",
+                "X-GitHub-Api-Version": COPILOT_API_VERSION,
+            },
+            "account lookup",
+        )
+    except (_CopilotHTTPError, LLMConfigError):
+        return None
+    endpoints = payload.get("endpoints")
+    has_api = isinstance(endpoints, dict) and isinstance(endpoints.get("api"), str)
+    if not isinstance(payload.get("copilot_plan"), str) and not has_api:
+        return None
+    return payload
+
+
+def _copilot_api_base(settings: Settings, account: dict | None) -> str:
+    """Explicit LLM_BASE_URL wins. Otherwise the account host, else the preset."""
+    explicit = (os.environ.get("LLM_BASE_URL") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    endpoints = (account or {}).get("endpoints")
+    if isinstance(endpoints, dict):
+        api = endpoints.get("api")
+        if isinstance(api, str) and api.startswith("https://"):
+            return api.rstrip("/")
+    return (settings.base_url or "").rstrip("/")
+
+
+def _copilot_bearer(settings: Settings) -> tuple[str, str]:
+    """(bearer, api base).
+
+    The exchange is the normal path. HTTP 403/404 there is what GitHub CLI
+    OAuth tokens and individual plans get; the model host then accepts the
+    GitHub token itself. A classic ghp_ token is rejected with a specific
+    message instead of being sent on.
+    """
+    with _COPILOT_LOCK:
+        direct = _COPILOT_DIRECT.get(settings.api_key)
+    if direct:
+        return settings.api_key, direct
+    try:
+        session = _copilot_session(settings.api_key)
+    except LLMConfigError as exc:
+        text = str(exc)
+        if "HTTP 403" not in text and "HTTP 404" not in text:
+            raise
+        if settings.api_key.startswith("ghp_"):
+            raise LLMConfigError(
+                "Classic personal access tokens (ghp_) are not supported by Copilot. "
+                "Run `gh auth token` or `copilot login` and put that OAuth token in GH_TOKEN."
+            ) from exc
+        account = _copilot_account(settings.api_key)
+        if account is None and not (os.environ.get("LLM_BASE_URL") or "").strip():
+            raise
+        base = _copilot_api_base(settings, account)
+        with _COPILOT_LOCK:
+            _COPILOT_DIRECT[settings.api_key] = base
+        print(
+            f"copilot: token exchange was rejected; using the GitHub token directly at {base}.",
+            file=sys.stderr,
+        )
+        return settings.api_key, base
+    return session, (settings.base_url or "").rstrip("/")
+
+
 def _copilot_headers(integration_id: str) -> dict[str, str]:
     return {
         "Copilot-Integration-Id": integration_id,
@@ -442,8 +522,15 @@ def _copilot_chat_ids(payload: dict) -> list[str]:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
         caps = item.get("capabilities")
-        if isinstance(caps, dict) and caps.get("type") == "chat" and item["id"] not in ids:
-            ids.append(item["id"])
+        if not isinstance(caps, dict) or caps.get("type") != "chat" or item["id"] in ids:
+            continue
+        # Some catalog rows are chat-typed but only speak /responses. This
+        # client posts to /chat/completions. No endpoint list means the older
+        # models, which do accept that path.
+        endpoints = item.get("supported_endpoints")
+        if isinstance(endpoints, list) and endpoints and "/chat/completions" not in endpoints:
+            continue
+        ids.append(item["id"])
     return ids
 
 
@@ -459,15 +546,14 @@ def _copilot_resolve(settings: Settings) -> tuple[str, list[str]]:
     with _COPILOT_MODELS_LOCK:
         if key in _COPILOT_CATALOG:
             return _COPILOT_CATALOG[key]
-        base = (settings.base_url or "").rstrip("/")
+        bearer, base = _copilot_bearer(settings)
         for index, integration_id in enumerate(candidates):
             last = index == len(candidates) - 1
-            session = _copilot_session(settings.api_key)
             try:
                 payload = _copilot_get(
                     f"{base}/models",
                     {
-                        "Authorization": f"Bearer {session}",
+                        "Authorization": f"Bearer {bearer}",
                         "Accept": "application/json",
                         "User-Agent": "rag-app",
                         **_copilot_headers(integration_id),
@@ -480,6 +566,7 @@ def _copilot_resolve(settings: Settings) -> tuple[str, list[str]]:
                 if exc.code == 401:
                     with _COPILOT_LOCK:
                         _COPILOT_SESSIONS.pop(settings.api_key, None)
+                        _COPILOT_DIRECT.pop(settings.api_key, None)
                 if not last and exc.code != 401:
                     print(
                         f"copilot: Copilot-Integration-Id {integration_id!r} was rejected "
@@ -492,9 +579,13 @@ def _copilot_resolve(settings: Settings) -> tuple[str, list[str]]:
                 raise LLMConfigError(f"Copilot model discovery failed: HTTP {exc.code}.") from None
             ids = _copilot_chat_ids(payload)
             _COPILOT_CATALOG[key] = (integration_id, ids)
+            advice = (
+                f" Set LLM_MODEL={COPILOT_RECOMMENDED_MODEL} (recommended) to pin one."
+                if COPILOT_RECOMMENDED_MODEL in ids
+                else " Set LLM_MODEL to one of them."
+            )
             print(
-                f"copilot: chat models: {', '.join(ids) or '(none)'}. "
-                f"Set LLM_MODEL={COPILOT_RECOMMENDED_MODEL} (recommended) to pin one.",
+                f"copilot: chat models: {', '.join(ids) or '(none)'}.{advice if ids else ''}",
                 file=sys.stderr,
             )
             return _COPILOT_CATALOG[key]
@@ -539,12 +630,12 @@ def _copilot_startup(settings: Settings) -> None:
 
 def _copilot_client(settings: Settings):
     integration_id, _ids = _copilot_resolve(settings)
-    session = _copilot_session(settings.api_key)
+    bearer, base = _copilot_bearer(settings)
     from openai import OpenAI
 
     return OpenAI(
-        api_key=session,
-        base_url=settings.base_url,
+        api_key=bearer,
+        base_url=base,
         default_headers=_copilot_headers(integration_id),
         # The SDK retries 429 by default and honors Retry-After, which can
         # stall for minutes before the quota message. Fail on the first 429.
@@ -563,6 +654,7 @@ def _copilot_map_error(exc: Exception, settings: Settings) -> Exception | None:
     if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
         with _COPILOT_LOCK:  # next call re-exchanges instead of reusing a bad token
             _COPILOT_SESSIONS.pop(settings.api_key, None)
+            _COPILOT_DIRECT.pop(settings.api_key, None)
         return _copilot_scope_error(exc.status_code, "model request")
     if isinstance(exc, openai.BadRequestError):
         return _copilot_bad_request_error(exc, settings)
