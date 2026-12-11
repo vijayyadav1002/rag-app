@@ -796,6 +796,10 @@ The README’s “production version” list is not a backlog we forgot. It is t
 
 If you implement those later, keep `chunk.py` / `lexical.py` / `retrieve.py` / `generate.py` / `llm.py` as the brain. New ideas should be new stages you can turn off in `eval.py`.
 
+### Why we log queries before tuning the index
+
+Every retrieval idea left on the list (HNSW, stemming, 1,200-character windows) is a guess until there is something real to measure it on. `eval.py` has twenty hand-labeled questions about a fake company. It cannot say what people actually type, or where the gate falls back to vector order. So the first change is not an index change. `server.py` writes one JSONL line per finished answer to `src/data/query_log.jsonl`: the question, the standalone rewrite, the ids and scores from each retrieval stage, the gate decision, the answer, its citations, and whether the same browser asked again within ten minutes. A thumbs up or down patches that line. The write happens on a background thread and any failure is a stderr warning, so logging can never slow or break an answer. The file is gitignored because it holds what users typed. Turning that log into a benchmark and an answer-quality score is the next step; tuning the index comes after.
+
 ---
 
 ## A 60-second live demo script (for you)

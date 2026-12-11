@@ -13,3 +13,5 @@ src/vault_questions.jsonl
 .superpowers/
 .cursor
 .worktrees/
+src/data/query_log.jsonl
+src/data/query_log.jsonl.tmp

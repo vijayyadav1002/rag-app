@@ -573,6 +573,7 @@ button.cite {
 }
 .answer-tools { margin-top: 0.55rem; display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .answer-tools button { font-size: 0.75rem; padding: 0.3rem 0.55rem; }
+button.ghost.vote-on { color: var(--ink); border-color: var(--muted); }
 .turn-wrong { box-shadow: inset 3px 0 0 var(--err); }
 mark.support { background: var(--amber-soft); color: inherit; }
 .support-miss { margin: 0.35rem 0 0; color: var(--err); font-size: 0.8rem; }

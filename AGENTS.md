@@ -17,7 +17,7 @@ All code lives in `src/`. Run commands from that directory.
 | `./.venv/bin/python chunk.py` | Print chunk count and a sample of chunks |
 | `./.venv/bin/python retrieve.py "query"` | Vector search, ungated rerank, confident order, and the hybrid pool; no LLM |
 
-There is no lint, format, test-runner, or deploy command. Do not add pytest.
+There is no lint, format, or deploy command. Do not add pytest. The one test file, `src/test_query_log.py`, is stdlib `unittest`: run `python test_query_log.py` from `src/` (needs `fastapi`; no model, index, or API key).
 
 ## Tech stack
 
@@ -95,7 +95,8 @@ Library is `GET /library` (`library.html`), not a panel on Ask. The only extra H
 - `src/static/library.html` — Library UI: review queue, editor, file list, folder pills, preview, upload, delete, Re-index. A selected folder pill stages `folder/basename`. The page button still rebuilds everything; a file row posts that one `.md`, `.pdf`, or image. Images have Preview, Ask, and Re-index file. A staged image upsert shows the picture from `GET /api/review/{path}/media`. PDFs have no editor.
 - `src/static/app.css` — shared dark/light theme, header, nav
 - `src/static/manifest.webmanifest` — PWA install metadata (name “Ask Northwind”, standalone, `start_url` `/`)
-- `src/static/sw.js` — caches the UI shell (`ask-northwind-v28`); precaches `/`, `/library`, `/app.css`, `/render.js`, and `/vendor/mermaid.min.js`; never `/ws` or `/api/*`. Bump the cache name when the shell changes.
+- `src/static/sw.js` — caches the UI shell (`ask-northwind-v29`); precaches `/`, `/library`, `/app.css`, `/render.js`, and `/vendor/mermaid.min.js`; never `/ws` or `/api/*`. Bump the cache name when the shell changes.
+- `src/query_log.py` — append-only `src/data/query_log.jsonl` (gitignored, schema `"v": 1`). `server.py` `_pump` calls `log_done()` once per finished answer; it only queues, and one daemon thread writes, so a slow or failing disk never touches the chat. Session id is the `northwind_sid` cookie. `POST /feedback` `{session_id, ts, vote}` patches that record's `feedback`; the `done` event carries `log: {session_id, ts}` for the page's thumbs. A follow-up within 10 minutes sets `prior_followup` on the later record. Plan: `docs/superpowers/plans/2026-12-10-query-logging-and-measurement.md`.
 - `src/generate.py` — `answer` and `answer_stream` call `retrieve_explained(..., hybrid=True)`. `cli.py` calls `answer`, so it searches that same fused pool and does not pass history. `SYSTEM_PROMPT` forces citations and “I don’t know”, and adds one closed mermaid fence when the user asks for a diagram, and does not add one on any other question. Labels are plain text. Empty history skips the rewrite and searches the typed question. A follow-up calls `complete()` (`REWRITE_MAX_TOKENS = 80`) for one standalone question. `clean_rewrite` keeps the first line, strips one pair of wrapping quotes, and rejects empty text or anything over `RETRIEVAL_QUERY_MAX` (400). Failure falls back to the previous user question plus the new one, capped at 400 characters, with the new question kept intact. `normalize_history` keeps completed pairs only: at most 8 messages, 1500 characters each, 6000 characters total; a trailing user item is dropped and the oldest pairs go first. Citation numbers apply only to this turn’s excerpts.
 - `src/llm.py` — vendor boundary: `complete()` / `stream()`; `LLM_PROVIDER` + `LLM_MODEL` + `LLM_BASE_URL` + `LLM_API_KEY`. `MAX_TOKENS` is 1200 so one diagram fits. The rewrite stays at 80. Format stays at 4096.
 - `src/eval.py` — `TEST_SET` of 20 labeled queries; metric is source-doc recall@k for vector, ungated rerank, confident rerank, and hybrid; not answer correctness. On this set those are 95% / 95% / 100% / 100% at k=1, and 100% at k=3 and k=5. Vector still misses “When do I need to enroll in health insurance as a new hire?” Ungated rerank still misses “What happens if I don't return my laptop when I leave the company?” Confident misses none. Hybrid misses none. The first three columns stay on `hybrid=False`.
@@ -123,7 +124,7 @@ Library is `GET /library` (`library.html`), not a panel on Ask. The only extra H
 
 ## Testing
 
-- No unit tests and no pytest. Accuracy is `eval.py` recall@k (did the expected `source_file` appear in the top-k chunks).
+- No pytest. The only unit tests are `src/test_query_log.py` (query log and `/feedback`). Retrieval accuracy is `eval.py` recall@k (did the expected `source_file` appear in the top-k chunks).
 - Verify library/API changes with `python -c` or FastAPI `TestClient` against `server.py`, plus `eval.py` when retrieval or `build()` changes. Do not add a test runner.
 - On this corpus the four `eval.py` columns at k=1 are 95% vector, 95% ungated rerank, 100% confident, and 100% hybrid, and 100% at k=3 and k=5. Vector and ungated rerank fail *different* queries (benefits enrollment vs laptop return). The confident column is still the vector pool plus the gate. Hybrid misses none. Treat eval-set changes as the source of truth, not a single example query. Fail a retrieval change if any column’s @3 drops below 100%, or if the confident column’s @1 drops below 100%.
 - `eval.py` does not call the LLM.

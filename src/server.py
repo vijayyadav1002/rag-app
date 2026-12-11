@@ -19,6 +19,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -82,11 +83,14 @@ from review import (
     stage_rename,
     stage_upload,
 )
+from query_log import QueryTurn, VOTES, log_done, log_feedback
 from retrieve import _load, reload as reload_index
 
 ROOT = Path(__file__).parent
 INDEX_PATH = ROOT / "index" / "chunks.faiss"
 STATIC_DIR = ROOT / "static"
+SID_COOKIE = "northwind_sid"
+SID_MAX_AGE = 365 * 24 * 60 * 60
 MISSES_PATH = Path(__file__).resolve().parent / "misses.jsonl"
 _MISS_QUESTION_MAX = 400
 _MISS_ANSWER_MAX = 6000
@@ -318,6 +322,22 @@ async def lock_middleware(request: Request, call_next):
     note_deadline(token_key(token), result.last_access)
     response = await call_next(request)
     _set_session_cookie(response, token)
+    return response
+
+
+@app.middleware("http")
+async def sid_middleware(request: Request, call_next):
+    """Give each browser a random id for the query log. Not the login token."""
+    response = await call_next(request)
+    if SID_COOKIE not in request.cookies:
+        response.set_cookie(
+            key=SID_COOKIE,
+            value=uuid.uuid4().hex,
+            max_age=SID_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
     return response
 
 
@@ -815,6 +835,18 @@ def api_misses(payload: dict) -> Response:
     return Response(status_code=204)
 
 
+@app.post("/feedback", status_code=204)
+def api_feedback(payload: dict) -> Response:
+    """Queue a thumbs vote. An unmatched vote is dropped with a warning, not an error."""
+    session_id = payload.get("session_id")
+    ts = payload.get("ts")
+    vote = payload.get("vote")
+    if not isinstance(session_id, str) or not session_id or not isinstance(ts, str) or vote not in VOTES:
+        raise HTTPException(status_code=400, detail="Send session_id, ts, and vote up or down.")
+    log_feedback(session_id, ts, vote)
+    return Response(status_code=204)
+
+
 @app.get("/manifest.webmanifest")
 def manifest() -> FileResponse:
     path = STATIC_DIR / "manifest.webmanifest"
@@ -850,8 +882,10 @@ async def _pump(
     scope: str | None,
     cancel: threading.Event,
     send_lock: asyncio.Lock,
+    session_id: str,
 ) -> None:
     loop = asyncio.get_running_loop()
+    turn = QueryTurn(question)
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
     def worker() -> None:
@@ -876,6 +910,12 @@ async def _pump(
             event = await queue.get()
             if event is None:
                 break
+            turn.see(event)
+            if event.get("type") == "done":
+                # The one logging call. Queues only; it cannot fail or wait.
+                logged = log_done(turn, session_id)
+                if logged:
+                    event = {**event, "log": logged}
             async with send_lock:
                 await websocket.send_json(event)
     except WebSocketDisconnect:
@@ -914,6 +954,7 @@ async def ws_ask(websocket: WebSocket) -> None:
     await websocket.accept()
     send_lock = asyncio.Lock()
     cancel = threading.Event()  # one event for this connection; do not rebind
+    session_id = websocket.cookies.get(SID_COOKIE) or uuid.uuid4().hex
     pump_task: asyncio.Task | None = None
     background: set[asyncio.Task] = set()
     register(token_key(token), websocket, cancel)
@@ -994,7 +1035,7 @@ async def ws_ask(websocket: WebSocket) -> None:
                 _active_answers += 1
                 _idle().clear()
                 try:
-                    await _pump(websocket, question, history, scope, turn_cancel, send_lock)
+                    await _pump(websocket, question, history, scope, turn_cancel, send_lock, session_id)
                 finally:
                     _active_answers -= 1
                     if _active_answers == 0:
