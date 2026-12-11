@@ -79,7 +79,10 @@ PROVIDERS = {
 }
 
 COPILOT_TOKEN_URL = "https://api.github.com/copilot_internal/v2/token"
-COPILOT_API_VERSION = "2022-11-28"
+COPILOT_API_VERSION = "2022-11-28"  # GitHub REST API, token exchange
+# Copilot gateway (/models, chat). It rejects 2022-11-28 with
+# 400 "invalid apiVersion"; 2025-04-01 is what current Copilot clients send.
+COPILOT_GATEWAY_API_VERSION = "2025-04-01"
 COPILOT_INTEGRATION_ID = "vscode-chat"
 # Session tokens live ~30 min. Re-exchange 5 min before expires_at.
 COPILOT_REFRESH_MARGIN = 300
@@ -427,7 +430,7 @@ def _copilot_session(github_token: str) -> str:
 def _copilot_headers(integration_id: str) -> dict[str, str]:
     return {
         "Copilot-Integration-Id": integration_id,
-        "X-GitHub-Api-Version": COPILOT_API_VERSION,
+        "X-GitHub-Api-Version": COPILOT_GATEWAY_API_VERSION,
     }
 
 

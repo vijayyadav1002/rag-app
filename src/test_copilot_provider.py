@@ -306,7 +306,7 @@ class ModelDiscoveryTests(CopilotTestCase):
         req = [r for r in calls if r.full_url.endswith("/models")][0]
         self.assertEqual(req.get_header("Authorization"), "Bearer session")
         self.assertEqual(req.get_header("Copilot-integration-id"), "vscode-chat")
-        self.assertEqual(req.get_header("X-github-api-version"), "2022-11-28")
+        self.assertEqual(req.get_header("X-github-api-version"), "2025-04-01")
 
     def test_default_integration_id_is_not_probed_twice(self) -> None:
         calls: list = []
@@ -465,7 +465,7 @@ class GatewayTests(CopilotTestCase):
         headers = {k.lower(): v for k, v in self.posts()[0][2].items()}
         self.assertEqual(headers["authorization"], "Bearer session-abc")
         self.assertEqual(headers["copilot-integration-id"], "vscode-chat")
-        self.assertEqual(headers["x-github-api-version"], "2022-11-28")
+        self.assertEqual(headers["x-github-api-version"], "2025-04-01")
 
     def test_session_is_exchanged_once_and_reused(self) -> None:
         llm.complete("sys", "one")
