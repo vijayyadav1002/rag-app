@@ -264,6 +264,38 @@ class ModelDiscoveryTests(CopilotTestCase):
             llm.warn_model_mismatch()
         self.assertIn("premium-request quota, not an API key balance", err.getvalue())
 
+    def test_startup_reports_bad_token_when_llm_model_is_set(self) -> None:
+        # LLM_MODEL set: load_settings does no network, so the startup check is
+        # the first place a bad/expired token shows up. It must not be hidden.
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        for where_url, where in ((llm.COPILOT_TOKEN_URL, "token exchange"), ("/models", "model discovery")):
+            for code in (401, 403):
+                with self.subTest(where=where, code=code):
+                    llm._COPILOT_SESSIONS.clear()
+                    llm._COPILOT_CATALOG.clear()
+                    calls: list = []
+
+                    def urlopen(request, timeout=None, where_url=where_url, code=code):
+                        calls.append(request)
+                        if request.full_url == where_url or request.full_url.endswith(where_url):
+                            raise http_error(code)
+                        if request.full_url == llm.COPILOT_TOKEN_URL:
+                            return FakeResponse({"token": "session", "expires_at": self.now + 1800})
+                        return FakeResponse(MODELS)
+
+                    err = io.StringIO()
+                    with mock.patch("urllib.request.urlopen", urlopen), contextlib.redirect_stderr(err):
+                        llm.warn_model_mismatch()  # must not raise: startup still binds
+                    text = err.getvalue()
+                    self.assertIn(f"GitHub rejected the token for Copilot ({where}, HTTP {code})", text)
+                    self.assertIn("`copilot` scope", text)
+                    # No fallback: only the Copilot endpoints were contacted.
+                    for request in calls:
+                        self.assertTrue(
+                            request.full_url == llm.COPILOT_TOKEN_URL or request.full_url.endswith("/models"),
+                            request.full_url,
+                        )
+
     def test_models_request_carries_session_token_and_headers(self) -> None:
         calls: list = []
         with mock.patch("urllib.request.urlopen", self.fake(calls)), contextlib.redirect_stderr(io.StringIO()):

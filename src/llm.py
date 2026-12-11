@@ -518,6 +518,11 @@ def _copilot_startup(settings: Settings) -> None:
         return  # model came from /models, so it is served by definition
     try:
         ids = _copilot_models(settings)
+    except LLMConfigError as exc:
+        # A bad/expired token or a failed exchange is a real config problem.
+        # Report it now with the same message the first request would raise.
+        print(f"copilot: {exc}", file=sys.stderr)
+        return
     except Exception:
         return  # advisory only; the first real call reports the failure
     if ids and settings.model not in ids:
