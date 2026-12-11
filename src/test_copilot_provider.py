@@ -414,11 +414,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if gw.chat_status in (401, 403):
             return self._json(gw.chat_status, {"error": {"message": "nope"}})
         if gw.chat_status == 400:
-            return self._json(
-                400,
-                {"error": {"message": "The requested model is not supported.", "code": "model_not_supported",
-                           "param": "model", "type": "invalid_request_error"}},
-            )
+            error = gw.chat_error or {"message": "The requested model is not supported.", "code": "model_not_supported",
+                                      "param": "model", "type": "invalid_request_error"}
+            return self._json(400, {"error": error})
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -445,6 +443,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.exchanges = 0
         self.chat_status = 200
         self.retry_after: str | None = None  # when set, 429 carries Retry-After and no x-should-retry
+        self.chat_error: dict | None = None  # 400 body; None means model_not_supported
         self.clock = lambda: NOW
 
 
@@ -524,8 +523,54 @@ class GatewayTests(CopilotTestCase):
                 self.assertIn("LLM_MODEL='gpt-6-luna'", msg)
                 self.assertIn("HTTP 400", msg)
                 self.assertIn("The requested model is not supported.", msg)
-                self.assertIn("Chat models from /models: gpt-6-luna, claude-sonnet-4.5", msg)
+                self.assertIn("Chat models from /models: claude-sonnet-4.5", msg)
                 self.assertNotIn("text-embedding", msg)
+                listed = msg.split("Chat models from /models:")[1]
+                self.assertNotIn("gpt-6-luna", listed)  # the failing model is not suggested
+
+    def test_400_context_length_exceeded_is_plain_without_model_advice(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        self.gw.chat_status = 400
+        self.gw.chat_error = {
+            "message": "This model's maximum context length is 128000 tokens.",
+            "code": "context_length_exceeded", "type": "invalid_request_error",
+        }
+        for call in (lambda: llm.complete("sys", "hi"), lambda: list(llm.stream("sys", "hi"))):
+            with self.subTest(call=call):
+                with self.assertRaises(llm.LLMConfigError) as ctx:
+                    call()
+                self.assertEqual(
+                    str(ctx.exception),
+                    "Copilot rejected the request (HTTP 400): This model's maximum context length is 128000 tokens.",
+                )
+                self.assertNotIn("LLM_MODEL", str(ctx.exception))
+                self.assertNotIn("Chat models from /models", str(ctx.exception))
+
+    def test_400_invalid_api_version_is_plain_without_model_advice(self) -> None:
+        settings = llm.load_settings()
+        err = llm._copilot_bad_request_error(Exception("bad request: error: invalid apiVersion"), settings)
+        self.assertEqual(str(err), "Copilot rejected the request (HTTP 400): bad request: error: invalid apiVersion.")
+
+    def test_400_model_error_by_message_without_code_gets_advice(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        settings = llm.load_settings()
+        llm._COPILOT_CATALOG[(settings.base_url or "", settings.api_key, "")] = (
+            "vscode-chat", ["gpt-6-luna", "claude-sonnet-4.5"],
+        )
+        err = llm._copilot_bad_request_error(Exception("The model `gpt-6-luna` does not exist"), settings)
+        self.assertIn("LLM_MODEL='gpt-6-luna'", str(err))
+        self.assertIn("Chat models from /models: claude-sonnet-4.5.", str(err))
+
+    def test_400_model_error_drops_list_when_only_current_model_listed(self) -> None:
+        os.environ["LLM_MODEL"] = "gpt-6-luna"
+        settings = llm.load_settings()
+        llm._COPILOT_CATALOG[(settings.base_url or "", settings.api_key, "")] = ("vscode-chat", ["gpt-6-luna"])
+        exc = Exception("unsupported")
+        exc.body = {"error": {"code": "model_not_found", "message": "model not found"}}
+        err = llm._copilot_bad_request_error(exc, settings)
+        self.assertIn("LLM_MODEL='gpt-6-luna'", str(err))
+        self.assertNotIn("Chat models from /models", str(err))
+        self.assertNotIn("Set LLM_MODEL", str(err))
 
     def test_400_uses_cached_discovery_without_another_models_request(self) -> None:
         self.gw.chat_status = 400
@@ -539,8 +584,8 @@ class GatewayTests(CopilotTestCase):
         with mock.patch.object(llm, "_copilot_models", side_effect=llm.LLMConfigError("down")):
             err = llm._copilot_bad_request_error(Exception("bad"), settings)
         self.assertIsInstance(err, llm.LLMConfigError)
-        self.assertIn(f"LLM_MODEL={settings.model!r}", str(err))
-        self.assertNotIn("Chat models from /models", str(err))
+        self.assertEqual(str(err), "Copilot rejected the request (HTTP 400): bad.")
+        self.assertNotIn("LLM_MODEL", str(err))
 
     def test_gateway_401_names_scope_and_drops_cached_session(self) -> None:
         llm.complete("sys", "warm")
@@ -659,7 +704,7 @@ class NonStreamingRateLimitTests(CopilotTestCase):
                 result = self.run_cli(script)
                 output = result.stdout + result.stderr
                 self.assertIn("LLM_MODEL='gpt-6-luna'", output)
-                self.assertIn("Chat models from /models: gpt-6-luna, claude-sonnet-4.5", output)
+                self.assertIn("Chat models from /models: claude-sonnet-4.5", output)
                 self.assertNotIn("Traceback", output)
                 self.assertNotIn("BadRequestError", output)
                 # Exit code is 0 because generate.answer() returns LLMConfigError

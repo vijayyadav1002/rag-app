@@ -17,6 +17,7 @@ exchange and two custom headers first. That lives here, not in generate.py.
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 import threading
@@ -575,27 +576,53 @@ def _copilot_cached_chat_ids(settings: Settings) -> list[str] | None:
     return cached[1] if cached else None
 
 
+_COPILOT_MODEL_ERROR_CODES = {"model_not_supported", "model_not_found"}
+# "model ... unsupported/unknown/not found/does not exist", or the reverse order.
+_COPILOT_MODEL_ERROR_TEXT = re.compile(
+    r"model.{0,60}\b(not supported|unsupported|unknown|not found|does not exist|invalid)\b"
+    r"|\b(unknown|unsupported|invalid)\b.{0,20}model",
+    re.IGNORECASE,
+)
+
+
+def _copilot_is_model_error(code: str, message: str) -> bool:
+    code = code.lower()
+    if code in _COPILOT_MODEL_ERROR_CODES:
+        return True
+    if code:  # any other explicit code (e.g. context_length_exceeded) is not about the model choice
+        return False
+    return bool(_COPILOT_MODEL_ERROR_TEXT.search(message))
+
+
 def _copilot_bad_request_error(exc: Exception, settings: Settings) -> LLMConfigError:
-    """400 from chat, e.g. model_not_supported: name the model and list the catalog."""
+    """400 from chat. Model advice only when the error is about the model."""
     body = getattr(exc, "body", None)
-    detail = ""
+    code = message = ""
     if isinstance(body, dict):
         err = body.get("error") if isinstance(body.get("error"), dict) else body
-        detail = str(err.get("message") or err.get("code") or "").strip()
-    detail = detail or str(getattr(exc, "message", "") or "").strip()
-    msg = f"Copilot rejected the request for LLM_MODEL={settings.model!r} (HTTP 400)"
-    msg += f": {detail}" if detail else "."
-    if detail and not msg.endswith("."):
-        msg += "."
+        code = str(err.get("code") or "").strip()
+        message = str(err.get("message") or "").strip()
+    message = message or str(getattr(exc, "message", "") or "").strip() or str(exc).strip()
+    detail = message or code
+    reason = f": {detail}" if detail else ""
+    if reason and not reason.endswith("."):
+        reason += "."
+
+    if not _copilot_is_model_error(code, message):
+        return LLMConfigError(f"Copilot rejected the request (HTTP 400){reason or '.'}")
+
+    msg = f"Copilot rejected the request for LLM_MODEL={settings.model!r} (HTTP 400){reason or '.'}"
     ids = _copilot_cached_chat_ids(settings)
     if ids is None:
         try:
             ids = _copilot_models(settings)
         except Exception:
             ids = None  # listing failed; just name the model
-    if ids:
-        msg += f" Chat models from /models: {', '.join(ids)}."
-    msg += " Set LLM_MODEL to one of the listed chat models." if ids else " Check LLM_MODEL."
+    others = [i for i in ids or [] if i != settings.model]
+    if others:
+        msg += f" Chat models from /models: {', '.join(others)}. Set LLM_MODEL to one of the listed chat models."
+    else:
+        msg += " Check LLM_MODEL."
     return LLMConfigError(msg)
 
 
