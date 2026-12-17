@@ -14,6 +14,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -422,6 +424,41 @@ class ApiTests(MultiDocsCase):
         res = self.upload(client)
         self.assertEqual(res.status_code, 200, res.text)
         self.assertIn("new.md", [p["target"] for p in res.json()["proposals"]])
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class UploadRootUiTests(MultiDocsCase):
+    """Run the page's uploadRoot() from library.html under node."""
+
+    def upload_root(self, roots: list[dict], selected: str = "") -> str | None:
+        html = (Path(__file__).parent / "static" / "library.html").read_text(encoding="utf-8")
+        start = html.index("    function uploadRoot() {")
+        end = html.index("\n    }\n", start) + len("\n    }")
+        script = "\n".join([
+            "let roots = " + json.dumps(roots) + ";",
+            "const docsRoot = {value: " + json.dumps(selected) + "};",
+            html[start:end],
+            "const result = uploadRoot();",
+            "console.log(JSON.stringify(result === undefined ? null : result));",
+        ])
+        out = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+        return json.loads(out.stdout)
+
+    def test_single_folder_mode_sends_no_label(self) -> None:
+        self.assertEqual(self.upload_root([]), "")
+
+    def test_one_usable_labeled_folder_sends_its_label(self) -> None:
+        self.folder("alpha")
+        self.set_docs(json.dumps([str(self.base / "alpha"), str(self.base / "gone")]))
+        roots = library.upload_roots()
+        self.assertEqual([row["label"] for row in roots], ["alpha"])
+        self.assertEqual(self.upload_root(roots), "alpha")
+        self.assertEqual(library.upload_target(self.upload_root(roots)), "alpha")
+
+    def test_several_usable_folders_need_a_choice(self) -> None:
+        roots = [{"label": "alpha", "path": "/x/alpha"}, {"label": "beta", "path": "/x/beta"}]
+        self.assertIsNone(self.upload_root(roots))
+        self.assertEqual(self.upload_root(roots, "beta"), "beta")
 
 
 if __name__ == "__main__":

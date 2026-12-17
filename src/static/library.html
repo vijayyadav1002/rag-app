@@ -282,7 +282,10 @@
     }
 
     function uploadRoot() {
-      if (roots.length < 2) return "";
+      // roots is sent only in labeled mode. One usable folder there is
+      // still labeled, so uploads must carry its label.
+      if (!roots.length) return "";
+      if (roots.length === 1) return roots[0].label;
       return docsRoot.value || null;
     }
     let page = 1;
