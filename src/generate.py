@@ -31,7 +31,8 @@ from pathlib import Path
 from threading import Event
 
 from library import _in_scope, empty_indexed_rows
-from llm import LLMConfigError, LLMRateLimitError, complete, load_settings, stream as llm_stream
+from llm import LLMConfigError, LLMRateLimitError, begin_usage_scope, collect_usage, complete, load_settings, stream as llm_stream
+from query_log import log_cli_answer
 from retrieve import RetrievedChunk, prompt_excerpts, retrieve_explained
 
 PREVIEW_CHARS = 240
@@ -285,6 +286,22 @@ def answer(
     top_k: int = 4,
     history: list | None = None,
     scope: str | None = None,
+) -> tuple[str, list[RetrievedChunk]]:
+    """CLI path. Logs one query-log record with the LLM usage, even on a 429 exit."""
+    begin_usage_scope()
+    text, chunks = "", []
+    try:
+        text, chunks = _answer(question, top_k, history, scope)
+        return text, chunks
+    finally:
+        log_cli_answer(question, text, chunks, collect_usage())
+
+
+def _answer(
+    question: str,
+    top_k: int,
+    history: list | None,
+    scope: str | None,
 ) -> tuple[str, list[RetrievedChunk]]:
     turns = normalize_history(history)
     query = _search_question(question, turns)

@@ -70,7 +70,7 @@ from media import (
     stage_media,
     upload_kind,
 )
-from llm import LLMConfigError, warn_model_mismatch
+from llm import LLMConfigError, begin_usage_scope, collect_usage, warn_model_mismatch
 from review import (
     ConflictError,
     ReviewError,
@@ -887,12 +887,16 @@ async def _pump(
     loop = asyncio.get_running_loop()
     turn = QueryTurn(question)
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    usage: dict = {}  # set by the worker before it queues "done"
 
     def worker() -> None:
+        begin_usage_scope()  # LLM calls on this thread, rewrite included
         try:
             for event in answer_stream(question, cancel=cancel, history=history, scope=scope):
                 if cancel.is_set():
                     break
+                if event.get("type") == "done":
+                    usage["llm"] = collect_usage()
                 asyncio.run_coroutine_threadsafe(queue.put(event), loop).result()
         except Exception as exc:
             if not cancel.is_set():
@@ -913,7 +917,7 @@ async def _pump(
             turn.see(event)
             if event.get("type") == "done":
                 # The one logging call. Queues only; it cannot fail or wait.
-                logged = log_done(turn, session_id)
+                logged = log_done(turn, session_id, usage.get("llm"))
                 if logged:
                     event = {**event, "log": logged}
             async with send_lock:
