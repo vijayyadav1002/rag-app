@@ -19,7 +19,13 @@ import pickle
 from datetime import datetime, timezone
 from pathlib import Path
 
-from chunk import markdown_paths, resolve_docs_dir
+from chunk import (
+    corpus_markdown_paths,
+    docs_roots,
+    multi_docs,
+    resolve_docs_dir,
+    split_corpus_name,
+)
 
 DOCS_DIR = resolve_docs_dir()
 INDEX_DIR = Path(__file__).parent / "index"
@@ -237,9 +243,8 @@ def _row_kind(name: str, kinds: dict[str, str]) -> str:
 
 
 def list_docs(docs_dir: Path | None = None, index_dir: Path | None = None) -> list[dict]:
-    from media import media_paths
+    from media import corpus_media_paths
 
-    docs_dir = docs_dir or DOCS_DIR
     meta = index_meta(index_dir)
     counts = chunk_counts(index_dir)
     indexed = set(meta["files"])
@@ -248,7 +253,7 @@ def list_docs(docs_dir: Path | None = None, index_dir: Path | None = None) -> li
     warnings = meta.get("warnings") or {}
     disk = {}
     kinds: dict[str, str] = {}
-    for path, rel in markdown_paths(docs_dir):
+    for path, rel in corpus_markdown_paths(docs_dir):
         st = path.stat()
         disk[rel] = {
             "name": rel,
@@ -257,7 +262,7 @@ def list_docs(docs_dir: Path | None = None, index_dir: Path | None = None) -> li
             "path": path,
         }
         kinds[rel] = "note"
-    for item in media_paths(docs_dir):
+    for item in corpus_media_paths(docs_dir):
         st = item.path.stat()
         disk[item.rel] = {
             "name": item.rel,
@@ -320,7 +325,6 @@ def empty_indexed_rows(docs_dir: Path | None = None, index_dir: Path | None = No
     counts = chunk_counts(index_dir)
     if counts is None:
         return []
-    root = (docs_dir or DOCS_DIR).resolve()
     rows: list[dict] = []
     for name in index_meta(index_dir)["files"]:
         if counts.get(name, 0) != 0:
@@ -329,9 +333,10 @@ def empty_indexed_rows(docs_dir: Path | None = None, index_dir: Path | None = No
         if candidate.is_absolute():
             continue
         try:
-            live = (root / candidate).resolve()
+            root, inner, _label = split_corpus_name(name, docs_dir)
+            live = (root / inner).resolve()
             live.relative_to(root)
-        except (OSError, ValueError):
+        except (OSError, ValueError, LookupError):
             continue
         if not live.is_file():
             continue
@@ -355,10 +360,18 @@ def save_upload(filename: str, data: bytes, docs_dir: Path | None = None) -> str
 
 
 def live_path(name: str, docs_dir: Path | None = None) -> tuple[Path, str]:
-    """Resolved file and its posix-relative name. Rejects paths outside the corpus."""
-    root = (docs_dir or DOCS_DIR).resolve()
+    """Resolved file and its posix-relative name. Rejects paths outside the corpus.
+
+    With several DOCS_DIR folders the first segment of the name is the
+    folder label, and the file must stay inside that folder. A name whose
+    label matches no usable folder is a missing file.
+    """
     rel = safe_md_relpath(name)
-    path = (root / rel).resolve()
+    try:
+        root, inner, _label = split_corpus_name(rel, docs_dir)
+    except LookupError as exc:
+        raise FileNotFoundError(rel) from exc
+    path = (root / inner).resolve()
     try:
         path.relative_to(root)
     except ValueError as exc:
@@ -405,9 +418,8 @@ def search_phrases(
     needle = (query or "").strip().lower()
     if len(needle) < 2:
         return []
-    docs_dir = docs_dir or DOCS_DIR
     hits: list[dict] = []
-    for path, rel in markdown_paths(docs_dir):
+    for path, rel in corpus_markdown_paths(docs_dir):
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -472,9 +484,8 @@ def heading_questions(
     worth suggesting. A heading that does not read as a question is
     skipped. An empty row is allowed.
     """
-    docs_dir = docs_dir or DOCS_DIR
     queues: list[tuple[str, list[str]]] = []
-    for path, rel in markdown_paths(docs_dir):
+    for path, rel in corpus_markdown_paths(docs_dir):
         if not _in_scope(rel, scope):
             continue
         try:
@@ -508,6 +519,29 @@ def heading_questions(
             break
         depth += 1
     return picked
+
+
+def upload_roots() -> list[dict]:
+    """Labeled folders an upload can target. Empty unless several are configured."""
+    if not multi_docs():
+        return []
+    return [{"label": label, "path": str(root)} for root, label in docs_roots()]
+
+
+def upload_target(docs_root: str) -> str:
+    """Label prefix for a new upload, or "" when one folder is configured.
+
+    With several folders the caller must name one of their labels.
+    """
+    roots = upload_roots()
+    if not roots:
+        return ""
+    chosen = (docs_root or "").strip()
+    if not chosen:
+        raise UploadError("Choose a target folder.")
+    if chosen not in {row["label"] for row in roots}:
+        raise UploadError("That folder is not a configured DOCS_DIR folder.")
+    return chosen
 
 
 def delete_doc(name: str, docs_dir: Path | None = None) -> None:

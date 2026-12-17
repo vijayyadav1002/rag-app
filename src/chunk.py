@@ -12,8 +12,10 @@ in half, which is one of the most common causes of bad retrieval in real
 RAG systems.
 """
 
+import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,18 +30,181 @@ SECTION_PROMPT_MAX = 4000  # body chars of a section sent when a hit is expanded
 _ROOT = Path(__file__).resolve().parent
 
 
-def resolve_docs_dir() -> Path:
-    """Corpus folder: DOCS_DIR env, else src/docs.
-
-    Relative values are from src/, not cwd. ~ expands. Blank is unset.
-    """
-    raw = (os.environ.get("DOCS_DIR") or "").strip()
-    if not raw:
-        return (_ROOT / "docs").resolve()
+def _resolve_one(raw: str) -> Path:
     path = Path(raw).expanduser()
     if not path.is_absolute():
         path = _ROOT / path
     return path.resolve()
+
+
+def resolve_docs_dir() -> Path:
+    """First corpus folder: DOCS_DIR env, else src/docs.
+
+    Relative values are from src/, not cwd. ~ expands. Blank is unset.
+    When DOCS_DIR is a JSON list, this is the first usable folder. Code
+    that walks the corpus uses docs_roots() so every folder is included.
+    """
+    raw = (os.environ.get("DOCS_DIR") or "").strip()
+    if not raw:
+        return (_ROOT / "docs").resolve()
+    if raw.startswith("["):
+        roots = docs_roots()
+        return roots[0][0] if roots else _NO_CORPUS
+    return _resolve_one(raw)
+
+
+# Not a directory, so every walk over it finds nothing.
+_NO_CORPUS = _ROOT / ".docs-dir-no-usable-folder"
+_warned: set[str] = set()
+
+
+def _warn_once(message: str) -> None:
+    if message in _warned:
+        return
+    _warned.add(message)
+    print(f"DOCS_DIR: {message}", file=sys.stderr)
+
+
+def _unusable(path: Path) -> str | None:
+    try:
+        if not path.exists():
+            return "missing"
+        if not path.is_dir():
+            return "not a folder"
+        with os.scandir(path):
+            pass
+    except OSError:
+        return "unreadable"
+    return None
+
+
+def _label(path: Path) -> str:
+    """Folder name as one safe path segment. Hidden names would be rejected."""
+    name = path.name
+    if not name or name in (".", ".."):
+        return "folder"
+    if name.startswith("."):
+        return "folder" + name
+    return name
+
+
+def docs_roots() -> list[tuple[Path, str]]:
+    """Usable corpus folders as (resolved folder, label).
+
+    DOCS_DIR unset: src/docs. A plain path: that folder, as before, even
+    when it is missing. A JSON array of folder paths: each entry that is
+    an existing, readable folder. Any other entry is skipped with a
+    warning, and the same folder listed twice is kept once. The label is
+    "" unless two or more distinct folders are listed; then it is the
+    folder name, with -2, -3, ... added when names repeat. Labels follow
+    list order and count skipped folders, so a folder that is away for a
+    while keeps the other labels stable. No usable folder returns [].
+    """
+    raw = (os.environ.get("DOCS_DIR") or "").strip()
+    if not raw:
+        return [((_ROOT / "docs").resolve(), "")]
+    if not raw.startswith("["):
+        return [(_resolve_one(raw), "")]
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        _warn_once("value starts with '[' but is not a valid JSON array. No folders loaded.")
+        return []
+
+    distinct: list[Path] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            _warn_once(f"skipped {entry!r}: not a folder path.")
+            continue
+        try:
+            path = _resolve_one(entry.strip())
+        except (OSError, RuntimeError, ValueError):
+            _warn_once(f"skipped {entry!r}: not a usable path.")
+            continue
+        if path in distinct:
+            _warn_once(f"skipped {entry!r}: same folder listed twice.")
+            continue
+        distinct.append(path)
+
+    labels: dict[Path, str] = {}
+    taken: set[str] = set()
+    for path in distinct:
+        base = _label(path)
+        label, n = base, 2
+        while label in taken:
+            label = f"{base}-{n}"
+            n += 1
+        taken.add(label)
+        labels[path] = label
+
+    usable: list[Path] = []
+    for path in distinct:
+        reason = _unusable(path)
+        if reason:
+            _warn_once(f"skipped {path}: {reason}.")
+            continue
+        usable.append(path)
+    if not usable:
+        _warn_once("no usable folder in the list. The corpus is empty.")
+        return []
+    if len(distinct) < 2:
+        return [(usable[0], "")]
+    return [(path, labels[path]) for path in usable]
+
+
+def multi_docs() -> bool:
+    """True when source_file names carry a folder label."""
+    return any(label for _root, label in docs_roots())
+
+
+def corpus_roots(docs_dir: Path | None = None) -> list[tuple[Path, str]]:
+    """Configured roots, or one explicit folder with no label.
+
+    None means the configured DOCS_DIR folders, which may be several.
+    """
+    if docs_dir is None:
+        return docs_roots()
+    return [(docs_dir.resolve(), "")]
+
+
+def corpus_markdown_paths(docs_dir: Path | None = None) -> list[tuple[Path, str]]:
+    """markdown_paths across every corpus folder, names prefixed when labeled.
+
+    A file reached from two folders (one nested in the other, or a symlink)
+    is listed once, under the first folder.
+    """
+    found: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+    for root, label in corpus_roots(docs_dir):
+        for path, rel in markdown_paths(root):
+            if path in seen:
+                continue
+            seen.add(path)
+            found.append((path, f"{label}/{rel}" if label else rel))
+    found.sort(key=lambda item: item[1])
+    return found
+
+
+def split_corpus_name(name: str, docs_dir: Path | None = None) -> tuple[Path, str, str]:
+    """(folder, name inside that folder, label) for a corpus name.
+
+    Without labels the folder is the only root and the name is unchanged.
+    With labels the first segment picks the folder. Raises LookupError when
+    no labeled folder matches, the name is only a label, or no folder is
+    usable.
+    """
+    roots = corpus_roots(docs_dir)
+    if not roots:
+        raise LookupError(name)
+    if not roots[0][1]:
+        return roots[0][0], name, ""
+    label, _sep, rest = name.partition("/")
+    for root, root_label in roots:
+        if root_label == label:
+            if not rest:
+                raise LookupError(name)
+            return root, rest, label
+    raise LookupError(name)
 
 
 @dataclass
@@ -219,8 +384,8 @@ def chunk_directory(docs_dir: Path) -> list[Chunk]:
 
 
 if __name__ == "__main__":
-    docs_dir = resolve_docs_dir()
-    chunks = chunk_directory(docs_dir)
-    print(f"{len(chunks)} chunks from {len(markdown_paths(docs_dir))} docs\n")
+    docs = corpus_markdown_paths()
+    chunks = [c for path, rel in docs for c in chunk_document(path, source_file=rel)]
+    print(f"{len(chunks)} chunks from {len(docs)} docs\n")
     for c in chunks[:5]:
         print(f"[{c.chunk_id}] ({len(c.text)} chars)\n{c.text[:200]}\n---")
