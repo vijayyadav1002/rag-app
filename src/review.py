@@ -193,6 +193,7 @@ def stage_upload(
     docs_dir: Path | None = None,
     review_dir: Path | None = None,
     folder: str = "",
+    docs_root: str = "",
 ) -> Proposal:
     try:
         name = safe_md_name(filename)
@@ -214,7 +215,10 @@ def stage_upload(
     except UnicodeDecodeError as exc:
         raise UploadError("File is not valid UTF-8.") from exc
     body, origin, format_error = _formatted(text)
-    docs = docs_dir or library.DOCS_DIR
+    if docs_root:
+        # Several DOCS_DIR folders: the chosen label names the target folder.
+        rel = safe_md_relpath(docs_root + "/" + rel)
+    docs = docs_dir
     path, rel = live_path(rel, docs)
     iso, ns, digest = _base(path)
     proposal = Proposal(
@@ -237,7 +241,7 @@ def stage_delete(
     docs_dir: Path | None = None,
     review_dir: Path | None = None,
 ) -> Proposal:
-    docs = docs_dir or library.DOCS_DIR
+    docs = docs_dir
     path, rel = live_path(name, docs)
     if not path.is_file():
         raise FileNotFoundError(rel)
@@ -272,7 +276,7 @@ def save_draft(
         existing = None
     if existing is not None and existing.op == "delete":
         raise ReviewError("A delete is pending for this file.")
-    docs = docs_dir or library.DOCS_DIR
+    docs = docs_dir
     path, _rel = live_path(rel, docs)
     iso, ns, digest = _base(path)
     proposal = Proposal(
@@ -297,7 +301,7 @@ def stage_rename(
     review_dir: Path | None = None,
 ) -> Proposal:
     """Stage a move. Approve writes the new path and removes the old one."""
-    docs = docs_dir or library.DOCS_DIR
+    docs = docs_dir
     path, rel = live_path(name, docs)
     if not path.is_file():
         raise FileNotFoundError(rel)
@@ -345,7 +349,7 @@ def approve(
     review_dir: Path | None = None,
 ) -> None:
     proposal = get_proposal(name, review_dir)
-    docs = docs_dir or library.DOCS_DIR
+    docs = docs_dir
     path, rel = live_path(proposal.target, docs)
     if proposal.op == "rename":
         if not proposal.dest:

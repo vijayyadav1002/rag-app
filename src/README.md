@@ -97,6 +97,11 @@ CLI scripts do not read `LOCK_PASSWORD`.
 Optional `DOCS_DIR` points the corpus (chunking, Library upload/delete, Re-index)
 at another folder of Markdown, PDF, and images. Relative paths are from `src/`.
 Unset keeps `docs/`. Nested `*.md`, `*.pdf`, and image files are indexed.
+It can also be a JSON array of folders, `DOCS_DIR='["/a/notes","/b/wiki"]'`.
+Folders only: a missing, unreadable, or non-folder entry is skipped with a warning.
+If none is usable, the corpus is empty and a build does not replace the index.
+With several folders, file names start with the folder name (`notes/a.md`), and
+the Library upload screen asks which folder to upload to.
 Image text is read locally at Re-index. A picture with no words adds no chunks.
 An upload while a folder pill is
 selected is staged at `folder/basename`. Approve still does not rebuild.

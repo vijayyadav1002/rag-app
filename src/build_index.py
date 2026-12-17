@@ -22,7 +22,6 @@ import faiss
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
-from chunk import resolve_docs_dir
 from library import file_digest
 from media import (
     ImageExtractError,
@@ -30,6 +29,7 @@ from media import (
     PdfExtractError,
     collect_corpus,
     collect_named,
+    corpus_file,
     indexable_relpath,
 )
 
@@ -69,7 +69,7 @@ def _publish(index_dir: Path, index, chunks, config) -> None:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _plan(docs_dir: Path, named: tuple[str, ...] | None):
+def _plan(docs_dir: Path | None, named: tuple[str, ...] | None):
     try:
         if named is None:
             return collect_corpus(docs_dir)
@@ -81,7 +81,6 @@ def _plan(docs_dir: Path, named: tuple[str, ...] | None):
 
 
 def build(docs_dir: Path | None = None, index_dir: Path | None = None) -> dict:
-    docs_dir = resolve_docs_dir() if docs_dir is None else docs_dir
     index_dir = INDEX_DIR if index_dir is None else index_dir
     corpus = _plan(docs_dir, None)
     chunks = list(corpus.chunks)
@@ -95,9 +94,9 @@ def build(docs_dir: Path | None = None, index_dir: Path | None = None) -> dict:
 
     files = list(corpus.files)
     digests = {
-        rel: file_digest(docs_dir / rel)
+        rel: file_digest(path)
         for rel in files
-        if (docs_dir / rel).is_file()
+        if (path := corpus_file(rel, docs_dir)) is not None and path.is_file()
     }
     config = {
         "embedding_model": EMBEDDING_MODEL,
@@ -127,7 +126,6 @@ def rebuild_paths(
         raise IndexBuildError(str(exc)) from exc
     if not rels:
         raise IndexBuildError("No files to re-index.")
-    docs_dir = resolve_docs_dir() if docs_dir is None else docs_dir
     index_dir = INDEX_DIR if index_dir is None else index_dir
     faiss_path = index_dir / "chunks.faiss"
     if not faiss_path.is_file():
@@ -198,8 +196,8 @@ def rebuild_paths(
     digests = dict(previous) if isinstance(previous, dict) else {}
     for rel in rels:
         digests.pop(rel, None)
-        path = docs_dir / rel
-        if path.is_file():
+        path = corpus_file(rel, docs_dir)
+        if path is not None and path.is_file():
             digests[rel] = file_digest(path)
     # Copied rows are not re-embedded. A sibling with no digest still needs
     # one: indexed_at moves, and list_docs uses mtime only when it is absent.
@@ -209,8 +207,8 @@ def rebuild_paths(
         recorded = digests.get(rel)
         if isinstance(recorded, str) and len(recorded) == 64:
             continue
-        path = docs_dir / rel
-        if path.is_file():
+        path = corpus_file(rel, docs_dir)
+        if path is not None and path.is_file():
             digests[rel] = file_digest(path)
     previous_files = config.get("files")
     published_files = set()

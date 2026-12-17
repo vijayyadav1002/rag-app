@@ -21,7 +21,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from chunk import chunk_document, markdown_paths, resolve_docs_dir, windowed_chunks
+from chunk import (
+    chunk_document,
+    corpus_markdown_paths,
+    corpus_roots,
+    markdown_paths,
+    split_corpus_name,
+    windowed_chunks,
+)
 from library import UnsafeNameError, file_digest, safe_folder, safe_md_relpath
 
 MEDIA_TYPES: dict[str, str] = {
@@ -173,9 +180,12 @@ def _contained(root: Path, rel: str) -> Path:
 
 def open_media(name: str, docs_dir: Path | None = None) -> MediaBytes:
     """Read one live corpus file for GET /api/media/{name}."""
-    root = (docs_dir or resolve_docs_dir()).resolve()
     rel = media_relpath(name)
-    path = _contained(root, rel)
+    try:
+        root, inner, _label = split_corpus_name(rel, docs_dir)
+    except LookupError as exc:
+        raise FileNotFoundError(rel) from exc
+    path = _contained(root, inner)
     if not path.exists():
         raise FileNotFoundError(rel)
     if not path.is_file():
@@ -221,6 +231,35 @@ def media_paths(docs_dir: Path) -> list[MediaFile]:
         found.append(MediaFile(resolved, rel.as_posix(), kind))
     found.sort(key=lambda item: item.rel)
     return found
+
+
+def corpus_media_paths(docs_dir: Path | None = None) -> list[MediaFile]:
+    """media_paths across every corpus folder, names prefixed when labeled.
+
+    A file reached from two folders is listed once, under the first folder.
+    """
+    found: list[MediaFile] = []
+    seen: set[Path] = set()
+    for root, label in corpus_roots(docs_dir):
+        for item in media_paths(root):
+            if item.path in seen:
+                continue
+            seen.add(item.path)
+            rel = f"{label}/{item.rel}" if label else item.rel
+            found.append(MediaFile(item.path, rel, item.kind))
+    found.sort(key=lambda item: item.rel)
+    return found
+
+
+def corpus_file(name: str, docs_dir: Path | None = None) -> Path | None:
+    """Live path of a corpus name, or None when it is outside its folder."""
+    try:
+        root, inner, _label = split_corpus_name(name, docs_dir)
+        path = (root / inner).resolve()
+        path.relative_to(root)
+    except (LookupError, OSError, ValueError):
+        return None
+    return path
 
 
 def _clean_page(text: str | None) -> str:
@@ -487,12 +526,12 @@ def collect_corpus(docs_dir: Path) -> Corpus:
     chunks = []
     files: list[str] = []
     warnings: list[tuple[str, str]] = []
-    for path, rel in markdown_paths(docs_dir):
+    for path, rel in corpus_markdown_paths(docs_dir):
         produced = chunk_document(path, source_file=rel)
         chunks.extend(produced)
         if produced:
             files.append(rel)
-    for item in media_paths(docs_dir):
+    for item in corpus_media_paths(docs_dir):
         if item.kind == "pdf":
             produced, warning = _pdf_chunks(item.path, item.rel)
         else:
@@ -508,13 +547,16 @@ def collect_named(docs_dir: Path, rels: tuple[str, ...]) -> Corpus:
     """Plan for paths rebuild_paths already checked. Does not walk the corpus."""
     if not rels:
         return Corpus((), ())
-    root = docs_dir.resolve()
     chunks = []
     files: list[str] = []
     warnings: list[tuple[str, str]] = []
     for rel in rels:
         checked = indexable_relpath(rel)
-        path = _contained(root, checked)
+        try:
+            root, inner, _label = split_corpus_name(checked, docs_dir)
+        except LookupError:
+            continue
+        path = _contained(root, inner)
         if not path.is_file():
             continue
         if checked.lower().endswith(".md"):
@@ -612,6 +654,7 @@ def stage_media(
     folder: str = "",
     docs_dir: Path | None = None,
     stage_dir: Path | None = None,
+    docs_root: str = "",
 ) -> StagedMedia:
     """Park image or PDF bytes outside the corpus until Approve."""
     del docs_dir  # The corpus is not written here. Approve is the gate.
@@ -624,6 +667,9 @@ def stage_media(
     except UnsafeNameError as exc:
         raise MediaPathError(str(exc)) from exc
     rel = media_relpath(prefix + "/" + base if prefix else base)
+    if docs_root:
+        # Several DOCS_DIR folders: the chosen label names the target folder.
+        rel = media_relpath(docs_root + "/" + rel)
     if not data:
         raise MediaPathError("Empty file.")
     if len(data) > MAX_MEDIA_BYTES:
@@ -647,9 +693,12 @@ def stage_delete(
     stage_dir: Path | None = None,
 ) -> StagedMedia:
     """Park a delete of a live image or PDF. Does not remove the live file."""
-    root = (docs_dir or resolve_docs_dir()).resolve()
     rel = media_relpath(name)
-    path = _contained(root, rel)
+    try:
+        root, inner, _label = split_corpus_name(rel, docs_dir)
+    except LookupError as exc:
+        raise FileNotFoundError(rel) from exc
+    path = _contained(root, inner)
     if not path.is_file():
         raise FileNotFoundError(rel)
     kind: Literal["image", "pdf"] = "pdf" if path.suffix.lower() == ".pdf" else "image"
@@ -706,8 +755,12 @@ def approve_media(
     """Make one staged media op live. Does not rebuild the index."""
     folder, meta = _load_staged(name, stage_dir)
     rel = str(meta.get("rel") or "")
-    root = (docs_dir or resolve_docs_dir()).resolve()
-    path = _contained(root, media_relpath(rel))
+    checked = media_relpath(rel)
+    try:
+        root, inner, _label = split_corpus_name(checked, docs_dir)
+    except LookupError as exc:
+        raise FileNotFoundError(checked) from exc
+    path = _contained(root, inner)
     op = meta.get("op")
     if op == "delete":
         if not path.is_file():
