@@ -15,6 +15,11 @@ exchanged for a short session token when GitHub allows it. Individual plans
 and GitHub CLI OAuth tokens (gho_) are rejected by that exchange; those use
 the token itself against the host named on the Copilot account. That lives
 here, not in generate.py.
+
+Copilot replies also carry what they cost (a `copilot_usage` frame in GitHub
+AI Credits). llm.py reads it and keeps one usage entry per call; callers open
+a scope with begin_usage_scope() and read it with collect_usage(). Other
+providers record nothing.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -93,9 +99,10 @@ COPILOT_INTEGRATION_ID = "vscode-chat"
 COPILOT_REFRESH_MARGIN = 300
 COPILOT_RECOMMENDED_MODEL = "gpt-6-luna"
 COPILOT_QUOTA_NOTE = (
-    "Copilot usage counts against your GitHub Copilot premium-request quota, "
-    "not an API key balance."
+    "Copilot usage is billed in GitHub AI Credits against your Copilot plan's "
+    "allowance, not an API key balance."
 )
+NANO_AIU_PER_CREDIT = 1_000_000_000  # copilot_usage.total_nano_aiu -> AI credits
 
 
 class LLMConfigError(Exception):
@@ -317,8 +324,9 @@ def _openai_stream(
 # (HTTP 403) and classic PATs (ghp_) are refused by the model host. Individual
 # plans then take the GitHub token itself to endpoints.api from
 # /copilot_internal/user (https://api.individual.githubcopilot.com).
-# _openai_complete / _openai_stream are reused as-is; _openai_client hands
-# them the Copilot client when settings.driver == "copilot".
+# _openai_client hands out the Copilot client when settings.driver == "copilot".
+# _copilot_complete / _copilot_stream send the same request as _openai_complete /
+# _openai_stream, but read headers and copilot_usage to record what it cost.
 
 _COPILOT_LOCK = threading.Lock()  # guards sessions, the direct-token cache, and the exchange
 _COPILOT_SESSIONS: dict[str, tuple[str, float]] = {}  # gh token -> (session, expires_at)
@@ -718,26 +726,221 @@ def _copilot_bad_request_error(exc: Exception, settings: Settings) -> LLMConfigE
     return LLMConfigError(msg)
 
 
+# --- Per-request usage (Copilot) ------------------------------------------
+# One scope per thread: server.py opens it in the answer worker, generate.answer
+# opens it for the CLI. Calls outside a scope are still summarized on stderr
+# (format_md runs that way) but are not kept.
+
+_USAGE = threading.local()
+
+
+def begin_usage_scope() -> None:
+    """Start collecting usage for LLM calls made on this thread."""
+    _USAGE.calls = []
+
+
+def collect_usage() -> dict | None:
+    """End this thread's scope. None when no Copilot call was made in it."""
+    calls = getattr(_USAGE, "calls", None)
+    _USAGE.calls = None
+    if not calls:
+        return None
+    reported = [c["credits"] for c in calls if c["credits_source"] == "reported"]
+    return {
+        "provider": "copilot",
+        "calls": calls,
+        "credits_total": round(sum(reported), 9) if reported else None,
+        "credits_missing": len(calls) - len(reported),
+    }
+
+
+def _usage_add(call: dict) -> None:
+    calls = getattr(_USAGE, "calls", None)
+    if calls is not None:
+        calls.append(call)
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    return int(value)
+
+
+def _extra(obj: object, name: str) -> object:
+    """A field the openai SDK does not declare (kept in model_extra), or None."""
+    extra = getattr(obj, "model_extra", None)
+    return extra.get(name) if isinstance(extra, dict) else None
+
+
+def _quota_snapshot(headers) -> dict | None:
+    """x-quota-snapshot-* headers (form-encoded, account-wide), or None."""
+    out: dict[str, dict[str, str]] = {}
+    for name, value in (headers.items() if headers is not None else []):
+        key = str(name).lower()
+        if key.startswith("x-quota-snapshot-") and value:
+            out[key[len("x-quota-snapshot-"):]] = dict(urllib.parse.parse_qsl(str(value)))
+    return out or None
+
+
+class _CopilotCall:
+    """Usage for one chat request. Billing data is unknown until a frame says otherwise."""
+
+    def __init__(self, settings: Settings, kind: str) -> None:
+        self.entry: dict = {
+            "kind": kind,
+            "model": settings.model,
+            "served_model": None,
+            "auth_path": None,  # set once the client has chosen the credential
+            "outcome": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "cached_tokens": None,
+            "cache_write_tokens": None,
+            "nano_aiu": None,
+            "credits": None,
+            "credits_source": "missing",
+            "quota_snapshot": None,
+        }
+
+    def auth_path(self, settings: Settings) -> None:
+        with _COPILOT_LOCK:
+            direct = settings.api_key in _COPILOT_DIRECT
+        self.entry["auth_path"] = "direct" if direct else "exchange"
+
+    def headers(self, headers) -> None:
+        self.entry["quota_snapshot"] = _quota_snapshot(headers)
+
+    def read(self, obj: object, terminal: bool) -> None:
+        """Take usage from a response or chunk. Zero placeholders before the end are ignored."""
+        model = getattr(obj, "model", None)
+        if isinstance(model, str) and model:
+            self.entry["served_model"] = model
+        usage = getattr(obj, "usage", None)
+        frame = _extra(obj, "copilot_usage")
+        if usage is not None:
+            prompt = _int_or_none(getattr(usage, "prompt_tokens", None))
+            completion = _int_or_none(getattr(usage, "completion_tokens", None))
+            if terminal or prompt or completion:
+                details = getattr(usage, "prompt_tokens_details", None)
+                self.entry["prompt_tokens"] = prompt
+                self.entry["completion_tokens"] = completion
+                self.entry["cached_tokens"] = _int_or_none(getattr(details, "cached_tokens", None))
+        if isinstance(frame, dict):
+            nano = _int_or_none(frame.get("total_nano_aiu"))
+            rows = frame.get("token_details")
+            rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+            counted = any(_int_or_none(r.get("token_count")) for r in rows)
+            if nano is not None and (terminal or nano > 0 or counted):
+                self.entry["nano_aiu"] = nano
+                self.entry["credits"] = nano / NANO_AIU_PER_CREDIT
+                self.entry["credits_source"] = "reported"
+                for row in rows:
+                    if row.get("token_type") == "cache_write":
+                        self.entry["cache_write_tokens"] = _int_or_none(row.get("token_count"))
+
+    def fail(self, exc: BaseException) -> None:
+        if self.entry["outcome"] is None:
+            self.entry["outcome"] = "rate_limited" if isinstance(exc, LLMRateLimitError) else "error"
+
+    def finish(self) -> None:
+        if self.entry["outcome"] is None:
+            self.entry["outcome"] = "error"
+        _usage_add(self.entry)
+        e = self.entry
+        credits = "unknown" if e["credits"] is None else f"{e['credits']:.6f}"
+        print(
+            f"copilot: {e['kind']} model={e['served_model'] or e['model']} "
+            f"outcome={e['outcome']} AI credits={credits}",
+            file=sys.stderr,
+        )
+
+
+def _copilot_mapped(exc: Exception, settings: Settings) -> Exception:
+    mapped = _copilot_map_error(exc, settings)
+    return exc if mapped is None else mapped
+
+
 def _copilot_complete(settings: Settings, system: str, user: str, max_tokens: int) -> str:
+    """_openai_complete plus usage: same request, read through with_raw_response."""
+    call = _CopilotCall(settings, "complete")
     try:
-        return _openai_complete(settings, system, user, max_tokens)
-    except Exception as exc:
-        mapped = _copilot_map_error(exc, settings)
-        if mapped is None:
-            raise
-        raise mapped from exc
+        try:
+            client = _openai_client(settings)
+            call.auth_path(settings)
+            raw = client.chat.completions.with_raw_response.create(
+                model=settings.model,
+                max_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            )
+        except Exception as exc:
+            mapped = _copilot_mapped(exc, settings)
+            call.fail(mapped)
+            if mapped is exc:
+                raise
+            raise mapped from exc
+        call.headers(raw.headers)
+        response = raw.parse()
+        call.read(response, terminal=True)
+        choice = response.choices[0]
+        if choice.finish_reason == "length":
+            call.entry["outcome"] = "truncated"
+            raise LLMTruncatedError("Formatting hit the token limit.")
+        call.entry["outcome"] = "ok"
+        return choice.message.content or ""
+    finally:
+        call.finish()
 
 
 def _copilot_stream(
     settings: Settings, system: str, user: str, cancel: Event | None
 ) -> Iterator[str]:
+    """_openai_stream plus usage. Credits arrive on the last chunks, so read to the end."""
+    call = _CopilotCall(settings, "stream")
     try:
-        yield from _openai_stream(settings, system, user, cancel)
-    except Exception as exc:
-        mapped = _copilot_map_error(exc, settings)
-        if mapped is None:
+        try:
+            client = _openai_client(settings)
+            call.auth_path(settings)
+            raw = client.chat.completions.with_raw_response.create(
+                model=settings.model,
+                max_tokens=MAX_TOKENS,
+                stream=True,
+                # Ask for the final usage chunk. Unverified against the real
+                # gateway; copilot_usage was observed with it set.
+                stream_options={"include_usage": True},
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            )
+            call.headers(raw.headers)
+            for chunk in raw.parse():
+                choice = chunk.choices[0] if chunk.choices else None
+                finish = choice.finish_reason if choice is not None else None
+                call.read(chunk, terminal=choice is None or finish is not None)
+                if finish == "length":
+                    call.entry["outcome"] = "truncated"
+                if _cancelled(cancel):
+                    call.entry["outcome"] = "cancelled"
+                    return
+                text = choice.delta.content if choice is not None else None
+                if text:
+                    yield text
+        except GeneratorExit:
+            call.entry["outcome"] = "cancelled"  # the caller stopped reading
             raise
-        raise mapped from exc
+        except Exception as exc:
+            mapped = _copilot_mapped(exc, settings)
+            call.fail(mapped)
+            if mapped is exc:
+                raise
+            raise mapped from exc
+        if call.entry["outcome"] is None:
+            call.entry["outcome"] = "ok"
+    finally:
+        call.finish()
 
 
 if __name__ == "__main__":
