@@ -84,9 +84,27 @@ Set `LLM_MODEL=gpt-6-luna`
 `GET /models`. A set-but-unlisted model only warns on stderr.
 When `LLM_MODEL` is unset, `load_settings` calls Copilot's `/models` to pick one,
 which adds a short network stall at startup; set `LLM_MODEL=gpt-6-luna` to skip it.
-Usage counts against
-the Copilot premium-request quota, not an API balance, and a 429 says when the quota
-resets. There is no fallback to another provider. Community proxies (copilot-api and
+Usage is billed in
+GitHub AI Credits against your Copilot plan's allowance, not an API balance, and a 429
+says when the quota resets. There is no fallback to another provider.
+
+**Copilot credits per request.** Copilot replies carry a `copilot_usage` frame with
+`total_nano_aiu` (1 AI credit = 1,000,000,000 nano-AIU). `llm.py` reads it, plus the
+token counts in `usage`, and keeps one entry per Copilot call. Each finished Ask answer
+and each CLI answer writes that usage to the query log as `llm_usage` (schema v2 in
+`query_log.py`): `provider`, `calls` (one entry per call, so a follow-up rewrite and
+the answer are separate entries), `credits_total` (sum of the calls that reported
+credits), and `credits_missing` (calls whose reply carried no billing data; those are
+never counted as 0). Each call entry has `kind` (`complete` or `stream`), `model`,
+`served_model`, `auth_path` (`exchange` or `direct`), `outcome` (`ok`,
+`truncated`, `cancelled`, `rate_limited`, or `error`), `prompt_tokens`,
+`completion_tokens`, `cached_tokens`, `cache_write_tokens`, `nano_aiu`,
+`credits`, `credits_source` (`reported` or `missing`), and `quota_snapshot`
+(the account-wide `x-quota-snapshot-*` headers, when present). `llm_usage` is null
+when no Copilot call ran, including for other providers. CLI records use session id
+`cli` and have empty retrieval lists. Every Copilot call also prints one stderr line
+with its outcome and credits; that is how `format_md.py` calls are tracked, since they
+run outside an answer and are not written to the query log. Community proxies (copilot-api and
 similar) are an alternative if you hit limits this path cannot solve.
 
 Copy `.env.example` to `.env` and uncomment one provider block. `.env` is

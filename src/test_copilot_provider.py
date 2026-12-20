@@ -18,6 +18,7 @@ import json
 import subprocess
 import sys
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -260,7 +261,7 @@ class QuotaMessageTests(CopilotTestCase):
     def test_missing_header_still_explains_quota(self) -> None:
         msg = str(llm._copilot_rate_limit_error({}))
         self.assertIn("did not say when", msg)
-        self.assertIn("premium-request quota", msg)
+        self.assertIn("GitHub AI Credits", msg)
 
 
 class ModelDiscoveryTests(CopilotTestCase):
@@ -326,12 +327,12 @@ class ModelDiscoveryTests(CopilotTestCase):
             llm.warn_model_mismatch()
         self.assertNotIn("not in the Copilot catalog", err.getvalue())
 
-    def test_startup_logs_premium_request_quota(self) -> None:
+    def test_startup_logs_ai_credit_billing(self) -> None:
         os.environ["LLM_MODEL"] = "gpt-6-luna"
         err = io.StringIO()
         with mock.patch("urllib.request.urlopen", self.fake([])), contextlib.redirect_stderr(err):
             llm.warn_model_mismatch()
-        self.assertIn("premium-request quota, not an API key balance", err.getvalue())
+        self.assertIn("GitHub AI Credits against your Copilot plan's allowance, not an API key balance", err.getvalue())
 
     def test_startup_reports_bad_token_when_llm_model_is_set(self) -> None:
         # LLM_MODEL set: load_settings does no network, so the startup check is
@@ -441,6 +442,29 @@ class ModelDiscoveryTests(CopilotTestCase):
                 llm.complete("s", "u")
 
 
+# Billing frames as the Copilot gateway sends them (shape from a live capture,
+# https://github.com/can1357/oh-my-pi/issues/21875). 4285520000 nano-AIU = 4.28552 AI credits.
+FINAL_USAGE = {"prompt_tokens": 20928, "completion_tokens": 35, "total_tokens": 20963,
+               "prompt_tokens_details": {"cached_tokens": 10936}}
+ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+              "prompt_tokens_details": {"cached_tokens": 0}}
+
+
+def copilot_frame(nano: int, counts: tuple[int, int, int, int]) -> dict:
+    kinds = ("input", "cache_read", "cache_write", "output")
+    return {
+        "token_details": [
+            {"batch_size": 1000000, "cost_per_batch": 1, "model": "gemini-4-carbon", "token_count": n, "token_type": k}
+            for k, n in zip(kinds, counts)
+        ],
+        "total_nano_aiu": nano,
+    }
+
+
+FINAL_FRAME = copilot_frame(4285520000, (9992, 10936, 7, 35))
+PLACEHOLDER_FRAME = copilot_frame(0, (0, 0, 0, 0))
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     server: "GatewayServer"
 
@@ -471,6 +495,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         gw = self.server
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         gw.seen.append(("POST", self.path, dict(self.headers)))
+        gw.bodies.append(body)
         if gw.chat_status == 429:
             return self._json(
                 429,
@@ -488,20 +513,38 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
+            for k, v in gw.extra_headers.items():
+                self.send_header(k, v)
             self.end_headers()
-            for word in ("one ", "two ", "three"):
-                chunk = {"choices": [{"index": 0, "delta": {"content": word}}]}
+            words = ("one ", "two ", "three")
+            for i, word in enumerate(words):
+                chunk: dict = {"choices": [{"index": 0, "delta": {"content": word}}]}
+                last = i == len(words) - 1
+                if gw.billing is not None:
+                    chunk["model"] = "gemini-4-carbon"
+                    chunk["choices"][0]["finish_reason"] = gw.finish if last else None
+                if gw.billing == "gemini":  # zero placeholders on every chunk, real frame on the last
+                    chunk["usage"] = FINAL_USAGE if last else ZERO_USAGE
+                    chunk["copilot_usage"] = FINAL_FRAME if last else PLACEHOLDER_FRAME
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
+            if gw.billing == "frame":  # trailing usage-only chunk
+                tail = {"choices": [], "model": "gemini-4-carbon", "usage": FINAL_USAGE, "copilot_usage": FINAL_FRAME}
+                self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
+            elif gw.billing == "tokens_only":
+                tail = {"choices": [], "usage": FINAL_USAGE}
+                self.wfile.write(f"data: {json.dumps(tail)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             return
-        self._json(
-            200,
-            {
-                "id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hello from copilot"}}],
-            },
-        )
+        reply: dict = {
+            "id": "x", "object": "chat.completion", "created": 0, "model": body["model"],
+            "choices": [{"index": 0, "finish_reason": gw.finish, "message": {"role": "assistant", "content": "hello from copilot"}}],
+        }
+        if gw.billing in ("frame", "gemini", "tokens_only"):
+            reply["usage"] = FINAL_USAGE
+        if gw.billing in ("frame", "gemini"):
+            reply["copilot_usage"] = FINAL_FRAME
+        self._json(200, reply, gw.extra_headers)
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -513,10 +556,15 @@ class GatewayServer(ThreadingHTTPServer):
         self.retry_after: str | None = None  # when set, 429 carries Retry-After and no x-should-retry
         self.chat_error: dict | None = None  # 400 body; None means model_not_supported
         self.clock = lambda: NOW
+        self.bodies: list = []  # chat request bodies
+        self.billing: str | None = None  # None, "frame", "gemini", or "tokens_only"
+        self.finish = "stop"
+        self.extra_headers: dict = {}
 
 
-@unittest.skipUnless(HAVE_OPENAI, "openai package not installed")
-class GatewayTests(CopilotTestCase):
+class GatewayCase(CopilotTestCase):
+    """Starts the fake gateway and points the Copilot provider at it."""
+
     def setUp(self) -> None:
         super().setUp()
         self.gw = GatewayServer()
@@ -533,6 +581,9 @@ class GatewayTests(CopilotTestCase):
     def posts(self) -> list:
         return [s for s in self.gw.seen if s[0] == "POST"]
 
+
+@unittest.skipUnless(HAVE_OPENAI, "openai package not installed")
+class GatewayTests(GatewayCase):
     def test_complete_sends_session_token_and_copilot_headers(self) -> None:
         self.assertEqual(llm.complete("sys", "hi"), "hello from copilot")
         headers = {k.lower(): v for k, v in self.posts()[0][2].items()}
@@ -694,6 +745,197 @@ class GatewayTests(CopilotTestCase):
         self.assertEqual(len(self.posts()), 2)  # one more attempt, no retries
 
 
+@unittest.skipUnless(HAVE_OPENAI, "openai package not installed")
+class UsageTests(GatewayCase):
+    """Per-request usage from the fake gateway: tokens, AI credits, and outcome."""
+
+    def calls(self, run) -> tuple[dict | None, str]:
+        err = io.StringIO()
+        llm.begin_usage_scope()
+        with contextlib.redirect_stderr(err):
+            try:
+                run()
+            finally:
+                usage = llm.collect_usage()
+        return usage, err.getvalue()
+
+    def only_call(self, usage: dict | None) -> dict:
+        self.assertIsNotNone(usage)
+        self.assertEqual(usage["provider"], "copilot")
+        self.assertEqual(len(usage["calls"]), 1)
+        return usage["calls"][0]
+
+    def assert_reported(self, call: dict) -> None:
+        self.assertEqual(call["credits_source"], "reported")
+        self.assertEqual(call["nano_aiu"], 4285520000)
+        self.assertAlmostEqual(call["credits"], 4.28552)
+        self.assertEqual(call["prompt_tokens"], 20928)
+        self.assertEqual(call["completion_tokens"], 35)
+        self.assertEqual(call["cached_tokens"], 10936)
+        self.assertEqual(call["cache_write_tokens"], 7)
+
+    def assert_missing(self, usage: dict | None) -> None:
+        call = self.only_call(usage)
+        self.assertEqual(call["credits_source"], "missing")
+        self.assertIsNone(call["credits"])
+        self.assertIsNone(call["nano_aiu"])
+        self.assertIsNone(usage["credits_total"])
+        self.assertEqual(usage["credits_missing"], 1)
+
+    def test_complete_records_copilot_usage(self) -> None:
+        self.gw.billing = "frame"
+        usage, err = self.calls(lambda: llm.complete("sys", "hi"))
+        call = self.only_call(usage)
+        self.assert_reported(call)
+        self.assertEqual(call["kind"], "complete")
+        self.assertEqual(call["outcome"], "ok")
+        self.assertEqual(call["model"], "gpt-6-luna")
+        self.assertEqual(call["auth_path"], "exchange")
+        self.assertAlmostEqual(usage["credits_total"], 4.28552)
+        self.assertEqual(usage["credits_missing"], 0)
+        self.assertIn("copilot: complete model=gpt-6-luna outcome=ok AI credits=4.285520", err)
+
+    def test_stream_records_copilot_usage_from_trailing_chunk(self) -> None:
+        self.gw.billing = "frame"
+        got: list = []
+        usage, _ = self.calls(lambda: got.extend(llm.stream("sys", "hi")))
+        self.assertEqual(got, ["one ", "two ", "three"])
+        call = self.only_call(usage)
+        self.assert_reported(call)
+        self.assertEqual(call["kind"], "stream")
+        self.assertEqual(call["outcome"], "ok")
+        self.assertEqual(call["served_model"], "gemini-4-carbon")
+        self.assertEqual(self.gw.bodies[-1]["stream_options"], {"include_usage": True})
+
+    def test_gemini_zero_placeholders_do_not_replace_final_frame(self) -> None:
+        self.gw.billing = "gemini"
+        usage, _ = self.calls(lambda: list(llm.stream("sys", "hi")))
+        self.assert_reported(self.only_call(usage))
+
+    def test_placeholders_only_count_as_missing_not_zero(self) -> None:
+        self.gw.billing = "gemini"
+        cancel = threading.Event()
+
+        def run() -> None:
+            for _piece in llm.stream("sys", "hi", cancel):
+                cancel.set()
+
+        usage, _ = self.calls(run)
+        self.assert_missing(usage)
+        self.assertEqual(usage["calls"][0]["outcome"], "cancelled")
+
+    def test_no_billing_data_is_missing_not_zero(self) -> None:
+        for run in (lambda: llm.complete("sys", "hi"), lambda: list(llm.stream("sys", "hi"))):
+            with self.subTest(run=run):
+                usage, err = self.calls(run)
+                self.assert_missing(usage)
+                self.assertEqual(usage["calls"][0]["outcome"], "ok")
+                self.assertIn("AI credits=unknown", err)
+
+    def test_tokens_without_copilot_usage_keep_tokens_and_mark_credits_missing(self) -> None:
+        self.gw.billing = "tokens_only"
+        usage, _ = self.calls(lambda: list(llm.stream("sys", "hi")))
+        self.assert_missing(usage)
+        self.assertEqual(usage["calls"][0]["prompt_tokens"], 20928)
+
+    def test_429_is_rate_limited(self) -> None:
+        self.gw.chat_status = 429
+        for run in (lambda: llm.complete("sys", "hi"), lambda: list(llm.stream("sys", "hi"))):
+            with self.subTest(run=run):
+                def guarded() -> None:
+                    with self.assertRaises(llm.LLMRateLimitError):
+                        run()
+
+                usage, _ = self.calls(guarded)
+                self.assert_missing(usage)
+                self.assertEqual(usage["calls"][0]["outcome"], "rate_limited")
+
+    def test_truncated_complete_keeps_its_credits(self) -> None:
+        self.gw.billing = "frame"
+        self.gw.finish = "length"
+
+        def run() -> None:
+            with self.assertRaises(llm.LLMTruncatedError):
+                llm.complete("sys", "hi")
+
+        usage, _ = self.calls(run)
+        call = self.only_call(usage)
+        self.assertEqual(call["outcome"], "truncated")
+        self.assert_reported(call)
+
+    def test_truncated_stream(self) -> None:
+        self.gw.billing = "gemini"
+        self.gw.finish = "length"
+        usage, _ = self.calls(lambda: list(llm.stream("sys", "hi")))
+        self.assertEqual(self.only_call(usage)["outcome"], "truncated")
+
+    def test_cancelled_stream(self) -> None:
+        cancel = threading.Event()
+
+        def run() -> None:
+            for _piece in llm.stream("sys", "hi", cancel):
+                cancel.set()
+
+        usage, _ = self.calls(run)
+        self.assertEqual(self.only_call(usage)["outcome"], "cancelled")
+
+    def test_caller_that_stops_reading_counts_as_cancelled(self) -> None:
+        def run() -> None:
+            gen = llm.stream("sys", "hi")
+            next(gen)
+            gen.close()
+
+        usage, _ = self.calls(run)
+        self.assertEqual(self.only_call(usage)["outcome"], "cancelled")
+
+    def test_quota_snapshot_headers_are_kept(self) -> None:
+        self.gw.billing = "frame"
+        self.gw.extra_headers = {"x-quota-snapshot-chat": "ent=0&rem=82.5&rst=2027-01-01T00%3A00%3A00Z"}
+        usage, _ = self.calls(lambda: llm.complete("sys", "hi"))
+        self.assertEqual(
+            self.only_call(usage)["quota_snapshot"],
+            {"chat": {"ent": "0", "rem": "82.5", "rst": "2027-01-01T00:00:00Z"}},
+        )
+
+    def test_two_calls_in_one_scope_add_up(self) -> None:
+        self.gw.billing = "frame"
+
+        def run() -> None:
+            llm.complete("rewrite", "q", max_tokens=80)
+            list(llm.stream("sys", "hi"))
+
+        usage, _ = self.calls(run)
+        self.assertEqual([c["kind"] for c in usage["calls"]], ["complete", "stream"])
+        self.assertAlmostEqual(usage["credits_total"], 2 * 4.28552)
+
+    def test_partial_credits_total_counts_missing_calls(self) -> None:
+        def run() -> None:
+            self.gw.billing = "frame"
+            llm.complete("sys", "a")
+            self.gw.billing = None
+            llm.complete("sys", "b")
+
+        usage, _ = self.calls(run)
+        self.assertAlmostEqual(usage["credits_total"], 4.28552)
+        self.assertEqual(usage["credits_missing"], 1)
+
+    def test_calls_outside_a_scope_are_not_kept(self) -> None:
+        self.gw.billing = "frame"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            llm.complete("sys", "hi")
+        self.assertIn("copilot: complete", err.getvalue())  # format_md runs this way
+        self.assertIsNone(llm.collect_usage())
+
+    def test_other_providers_record_nothing(self) -> None:
+        os.environ.update(LLM_PROVIDER="openai", LLM_API_KEY="k", LLM_BASE_URL=f"http://127.0.0.1:{self.gw.server_address[1]}")
+        self.gw.billing = "frame"
+        usage, err = self.calls(lambda: llm.complete("sys", "hi"))
+        self.assertIsNone(usage)
+        self.assertNotIn("copilot:", err)
+        self.assertNotIn("stream_options", self.gw.bodies[-1])
+
+
 # Runs one CLI entry point in a child process with retrieval stubbed to one
 # chunk, sentence_transformers stubbed (not needed here), and the Copilot token
 # endpoint pointed at the local fake gateway. No network beyond 127.0.0.1.
@@ -707,6 +949,9 @@ sys.modules.setdefault("sentence_transformers", stub)
 
 import llm
 llm.COPILOT_TOKEN_URL = sys.argv[1] + "/copilot_internal/v2/token"
+import query_log
+from pathlib import Path
+query_log.LOG_PATH = Path(sys.argv[3])
 import retrieve
 from retrieve import RetrievedChunk
 
@@ -732,10 +977,17 @@ class NonStreamingRateLimitTests(CopilotTestCase):
         base = f"http://127.0.0.1:{self.gw.server_address[1]}"
         env = dict(os.environ, LLM_PROVIDER="copilot", LLM_MODEL="gpt-6-luna", GH_TOKEN=PAT, LLM_BASE_URL=base)
         here = os.path.dirname(os.path.abspath(__file__))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log_path = os.path.join(tmp.name, "query_log.jsonl")
         return subprocess.run(
-            [sys.executable, "-c", CLI_DRIVER, base, os.path.join(here, script)],
+            [sys.executable, "-c", CLI_DRIVER, base, os.path.join(here, script), self.log_path],
             cwd=here, env=env, capture_output=True, text=True, timeout=60,
         )
+
+    def logged(self) -> list[dict]:
+        with open(self.log_path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle]
 
     def test_429_shows_friendly_message_no_traceback_nonzero_exit(self) -> None:
         self.gw.chat_status = 429
@@ -745,8 +997,10 @@ class NonStreamingRateLimitTests(CopilotTestCase):
                 output = result.stdout + result.stderr
                 self.assertNotEqual(result.returncode, 0, output)
                 self.assertIn("Generation failed: Copilot rate limit hit; quota resets at", result.stderr)
-                self.assertIn("premium-request quota", result.stderr)
+                self.assertIn("GitHub AI Credits", result.stderr)
                 self.assertNotIn("Traceback", output)
+                (row,) = self.logged()
+                self.assertEqual(row["llm_usage"]["calls"][0]["outcome"], "rate_limited")
                 self.assertNotIn("RateLimitError", output.replace("LLMRateLimitError", ""))
 
     def test_429_retry_after_cli_prints_message_quickly(self) -> None:
@@ -787,6 +1041,12 @@ class NonStreamingRateLimitTests(CopilotTestCase):
                 result = self.run_cli(script)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("hello from copilot", result.stdout)
+                (row,) = self.logged()
+                self.assertEqual((row["v"], row["session_id"]), (2, "cli"))
+                self.assertEqual(row["answer"], "hello from copilot")
+                self.assertEqual(row["citations"], ["pto_policy.md"])
+                call = row["llm_usage"]["calls"][0]
+                self.assertEqual((call["kind"], call["outcome"]), ("complete", "ok"))
 
 
 if __name__ == "__main__":

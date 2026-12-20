@@ -103,7 +103,7 @@ class QueryLogCase(unittest.TestCase):
     def test_one_record_with_schema(self) -> None:
         event = ask(self.client(), "How many PTO days?")
         (row,) = self.rows()
-        self.assertEqual(row["v"], 1)
+        self.assertEqual(row["v"], 2)
         self.assertEqual(row["session_id"], "sid-a")
         self.assertEqual(row["question_raw"], "How many PTO days?")
         self.assertEqual(row["answer"], "15 days [1] for How many PTO days?")
@@ -112,8 +112,41 @@ class QueryLogCase(unittest.TestCase):
         self.assertEqual(row["retrieval"]["rerank_top"], [{"id": "pto.md#Accrual", "score": 2.5}])
         self.assertIsNone(row["feedback"])
         self.assertFalse(row["prior_followup"])
+        self.assertIsNone(row["llm_usage"])  # the fake answer makes no Copilot call
         self.assertNotIn("SECRET EXCERPT", json.dumps(row))
         self.assertEqual(event["log"], {"session_id": "sid-a", "ts": row["ts"]})
+
+    def test_llm_usage_collected_by_the_worker_is_logged(self) -> None:
+        usage = {
+            "provider": "copilot",
+            "calls": [{"kind": "complete", "model": "gpt-6-luna", "outcome": "ok",
+                       "nano_aiu": 4285520000, "credits": 4.28552, "credits_source": "reported"},
+                      {"kind": "stream", "model": "gpt-6-luna", "outcome": "ok",
+                       "nano_aiu": None, "credits": None, "credits_source": "missing"}],
+            "credits_total": 4.28552,
+            "credits_missing": 1,
+        }
+        original = server.collect_usage
+        server.collect_usage = lambda: json.loads(json.dumps(usage))
+        self.addCleanup(setattr, server, "collect_usage", original)
+        ask(self.client(), "How many PTO days?")
+        (row,) = self.rows()
+        self.assertEqual(row["llm_usage"], usage)
+
+    def test_llm_usage_is_null_when_no_copilot_call_ran(self) -> None:
+        ask(self.client(), "How many PTO days?")
+        (row,) = self.rows()
+        self.assertIn("llm_usage", row)
+        self.assertIsNone(row["llm_usage"])
+
+    def test_cli_answer_is_logged_with_session_cli(self) -> None:
+        chunk = types.SimpleNamespace(source_file="pto.md", heading="Accrual")
+        query_log.log_cli_answer("How many PTO days?", "15 days", [chunk], None)
+        (row,) = self.rows()
+        self.assertEqual((row["v"], row["session_id"]), (2, "cli"))
+        self.assertEqual(row["answer"], "15 days")
+        self.assertEqual(row["citations"], ["pto.md#Accrual"])
+        self.assertIsNone(row["llm_usage"])
 
     def test_followup_flag_is_on_the_later_record(self) -> None:
         client = self.client()
@@ -138,7 +171,7 @@ class QueryLogCase(unittest.TestCase):
         self.assertEqual(len(rows), 20)
         self.assertEqual({row["session_id"] for row in rows}, {f"sid-{n}" for n in range(20)})
         for row in rows:
-            self.assertEqual(row["v"], 1)
+            self.assertEqual(row["v"], 2)
             self.assertTrue(row["question_raw"].startswith("question "))
 
     def test_unwritable_log_path_still_answers(self) -> None:
@@ -231,7 +264,7 @@ class QueryLogCase(unittest.TestCase):
                 read_until_done(ws)
             for block in range(20):
                 for mode in ("on", "off") if block % 2 == 0 else ("off", "on"):
-                    server.log_done = real_hook if mode == "on" else (lambda turn, sid: None)
+                    server.log_done = real_hook if mode == "on" else (lambda turn, sid, llm_usage=None: None)
                     for n in range(25):
                         start = time.perf_counter()
                         ws.send_json({"question": f"q {block} {n}"})
