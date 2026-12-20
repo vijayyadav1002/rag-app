@@ -97,6 +97,9 @@
 
     <section class="panel" id="ingest">
       <h2>Add files</h2>
+      <label class="tool-field" id="docs-root-field" hidden>Upload to folder
+        <select id="docs-root"></select>
+      </label>
       <div class="drop-zone" id="drop-zone">
         <p>Drop Markdown, PDF, or images here, or <button type="button" id="browse-files">browse</button></p>
         <p class="fine">Markdown up to 1 MB. Images and PDF up to 50 MB. Up to 20 files.</p>
@@ -253,6 +256,38 @@
     let lastDocs = [];
     let lastChunkTotal = null;
     let folder = "all";
+    let roots = [];
+    const docsRootField = document.getElementById("docs-root-field");
+    const docsRoot = document.getElementById("docs-root");
+
+    function setRoots(list) {
+      roots = Array.isArray(list) ? list.filter((item) => item && typeof item.label === "string") : [];
+      docsRootField.hidden = roots.length < 2;
+      if (roots.length < 2) return;
+      const current = docsRoot.value;
+      docsRoot.replaceChildren();
+      const none = document.createElement("option");
+      none.value = "";
+      none.textContent = "Choose a folder";
+      docsRoot.append(none);
+      for (const item of roots) {
+        const opt = document.createElement("option");
+        opt.value = item.label;
+        opt.textContent = item.label + " (" + item.path + ")";
+        docsRoot.append(opt);
+      }
+      const labels = roots.map((item) => item.label);
+      if (labels.includes(current)) docsRoot.value = current;
+      else if (folder !== "all" && labels.includes(folder)) docsRoot.value = folder;
+    }
+
+    function uploadRoot() {
+      // roots is sent only in labeled mode. One usable folder there is
+      // still labeled, so uploads must carry its label.
+      if (!roots.length) return "";
+      if (roots.length === 1) return roots[0].label;
+      return docsRoot.value || null;
+    }
     let page = 1;
     let docQuery = new URLSearchParams(location.search).get("doc");
 
@@ -395,6 +430,7 @@
         if (name === folder) button.className = "active";
         button.addEventListener("click", () => {
           folder = name;
+          if (roots.some((item) => item.label === name)) docsRoot.value = name;
           page = 1;
           renderPills();
           renderDocPage();
@@ -1026,6 +1062,7 @@
         if (body.rebuilding) {
           setRebuildLock(true);
           renderDocs(body.docs || [], body.num_chunks);
+          setRoots(body.roots);
           setLibStatus("Rebuilding…");
           startRebuildPoll();
           return;
@@ -1033,6 +1070,7 @@
         stopRebuildPoll();
         setRebuildLock(false);
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         const ahead = (body.docs || []).some((doc) => doc.state !== "indexed");
         renderStats(ahead);
         if (ahead) setLibStatus("Re-index to update search.");
@@ -1114,6 +1152,7 @@
         }
         if (!res.ok) { setLibStatus(detail(body, "Delete failed"), "err"); return; }
         renderDocs(body.docs, body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         setLibStatus("Staged for review.");
       } catch (err) {
@@ -1182,9 +1221,18 @@
     async function uploadFiles(files) {
       if (!files || !files.length) return;
       if (isOffline()) { setLibStatus(OFFLINE_MSG, "err"); return; }
+      const target = uploadRoot();
+      if (target === null) {
+        fileInput.value = "";
+        setLibStatus("Choose a folder to upload to.", "err");
+        docsRoot.focus();
+        return;
+      }
       const fd = new FormData();
       for (const file of files) fd.append("files", file);
-      if (folder !== "all") fd.append("folder", folder);
+      if (target) fd.append("docs_root", target);
+      // With several folders a pill is a folder label, not a subfolder.
+      if (folder !== "all" && !roots.some((item) => item.label === folder)) fd.append("folder", folder);
       try {
         const res = await fetch("/api/docs", { method: "POST", body: fd });
         fileInput.value = "";
@@ -1197,6 +1245,7 @@
           return;
         }
         if (body.docs) renderDocs(body.docs, body.num_chunks);
+        if (body.docs) setRoots(body.roots);
         if (body.proposals) renderReview(body.proposals, body.unreadable || 0);
         if (res.status === 207 || (body.errors && body.errors.length)) {
           const msg = (body.errors || []).map((item) => item.message).filter(Boolean).join(" ") || "Upload failed";
@@ -1218,6 +1267,7 @@
         const { res, body } = await putDraft();
         if (!res.ok) { showEditorError(res, body, "Save failed"); return; }
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         editorStatus.textContent = "Draft saved.";
         editorStatus.className = "";
@@ -1239,6 +1289,7 @@
         if (sessionEnded(res)) return;
         if (!res.ok) { showEditorError(res, body, "Formatting failed"); return; }
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         if (body.proposal) openEditor(body.proposal);
         editorStatus.textContent = "Formatted. Approve to write the live file.";
@@ -1272,6 +1323,7 @@
           return;
         }
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         if (openTarget === name) closeEditor();
         setLibStatus("Approved. Re-index to update search.", "ok");
@@ -1294,6 +1346,7 @@
         }
         if (!res.ok) { setLibStatus(detail(body, "Reject failed"), "err"); return; }
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         if (openTarget === name) closeEditor();
         setLibStatus("Rejected.");
@@ -1457,7 +1510,14 @@
         newNoteStatus.textContent = "Use a single .md file name.";
         return;
       }
-      const rel = folder ? folder + "/" + name : name;
+      let rel = folder ? folder + "/" + name : name;
+      const target = uploadRoot();
+      if (target === null) {
+        newNoteStatus.textContent = "Choose a folder to upload to.";
+        docsRoot.focus();
+        return;
+      }
+      if (target) rel = target + "/" + rel;
       if (lastDocs.some((doc) => doc.name === rel && doc.state !== "missing_on_disk")) {
         newNoteStatus.textContent = "That file already exists. Edit it instead.";
         return;
@@ -1479,6 +1539,7 @@
         newName.value = "";
         newNoteStatus.textContent = "Staged for review.";
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         const proposal = (body.proposals || []).find((item) => item.target === rel);
         if (proposal) openEditor(proposal);
@@ -1506,6 +1567,7 @@
         }
         renameDialog.close();
         renderDocs(body.docs || [], body.num_chunks);
+        setRoots(body.roots);
         renderReview(body.proposals || [], body.unreadable || 0);
         setLibStatus("Staged for review.");
       } catch (err) {

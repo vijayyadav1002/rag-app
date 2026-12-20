@@ -579,7 +579,7 @@ mark.support { background: var(--amber-soft); color: inherit; }
 .support-miss { margin: 0.35rem 0 0; color: var(--err); font-size: 0.8rem; }
 .vault-line { margin: 0.35rem 0 0; color: var(--muted); font-size: 0.9rem; }
 .scope-label { display: inline-flex; align-items: center; gap: 0.35rem; }
-.scope-label select, .thread-filter, .thread-rename, #new-folder, #new-name, #rename-dest {
+.scope-label select, #docs-root, .thread-filter, .thread-rename, #new-folder, #new-name, #rename-dest {
   background: var(--inset);
   color: var(--ink);
   border: 1px solid var(--line-strong);

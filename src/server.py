@@ -54,6 +54,8 @@ from library import (
     read_doc,
     safe_folder,
     search_phrases,
+    upload_roots,
+    upload_target,
 )
 from media import (
     MEDIA_TYPES,
@@ -372,7 +374,12 @@ def _docs_body() -> dict:
     pending.update(item.rel for item in pending_media())
     for row in docs:
         row["pending"] = row["name"] in pending
-    return {**_status_body(), "docs": docs}
+    body = {**_status_body(), "docs": docs}
+    roots = upload_roots()
+    if roots:
+        # Only when several DOCS_DIR folders are configured.
+        body["roots"] = roots
+    return body
 
 
 def _media_review_row(item) -> dict:
@@ -591,10 +598,15 @@ def api_read_doc(name: str) -> dict:
 async def api_upload(
     files: list[UploadFile] = File(default=[]),
     folder: str = Form(""),
+    docs_root: str = Form(""),
 ):
     _unlocked()
     if not files or len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(400, "Send between 1 and 20 files.")
+    try:
+        target = upload_target(docs_root)
+    except UploadError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if folder.strip():
         try:
             safe_folder(folder)
@@ -606,9 +618,9 @@ async def api_upload(
         try:
             kind = upload_kind(uf.filename or "")
             if kind == "markdown":
-                stage_upload(uf.filename or "", data, folder=folder)
+                stage_upload(uf.filename or "", data, folder=folder, docs_root=target)
             else:
-                stage_media(uf.filename or "", data, folder=folder)
+                stage_media(uf.filename or "", data, folder=folder, docs_root=target)
         except (UploadError, MediaPathError, MediaTooLarge, UnsafeNameError) as exc:
             errors.append({"name": uf.filename or "", "message": str(exc)})
     if errors and len(errors) == len(files):
