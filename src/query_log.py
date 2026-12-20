@@ -1,13 +1,16 @@
 """
 Append-only query log, written off the request path.
 
-server.py is the only caller. It builds one record per finished answer and
-hands it to `log_query()`, which only puts it on a queue. One daemon thread
+server.py builds one record per finished answer and hands it to
+`log_query()`, which only puts it on a queue. generate.answer() (the CLI)
+logs through `log_cli_answer()` with session id "cli". One daemon thread
 owns the file, so lines never interleave and a slow disk cannot delay an
 answer. A vote patches the matching line on that same thread. Every failure
 here is a warning on stderr, never an exception in the chat.
 
-Record fields (schema v1): see docs/superpowers/plans/2026-12-10-query-logging-and-measurement.md.
+Record fields: see docs/superpowers/plans/2026-12-10-query-logging-and-measurement.md.
+Schema v2 adds `llm_usage`: what llm.collect_usage() returned for the answer
+(Copilot calls with tokens and AI credits), or null when no Copilot call ran.
 Only ids, scores, and the answer are stored, never excerpt text.
 """
 
@@ -22,11 +25,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LOG_PATH = Path(__file__).resolve().parent / "data" / "query_log.jsonl"
 FOLLOWUP_SECONDS = 600
 FEEDBACK_TOLERANCE_SECONDS = 5.0
 VOTES = ("up", "down")
+CLI_SESSION_ID = "cli"
 _QUEUE_MAX = 10_000
 
 _queue: queue.Queue = queue.Queue(maxsize=_QUEUE_MAX)
@@ -96,7 +100,7 @@ class QueryTurn:
         except Exception as exc:
             _warn(f"could not read event: {exc}")
 
-    def record(self, session_id: str) -> dict:
+    def record(self, session_id: str, llm_usage: dict | None = None) -> dict:
         now = time.time()
         trace = self.trace if isinstance(self.trace, dict) else {}
         gate = None
@@ -120,18 +124,37 @@ class QueryTurn:
             "citations": citations,
             "prior_followup": _prior_followup(session_id, now),
             "feedback": None,
+            "llm_usage": llm_usage,
         }
 
 
-def log_done(turn: QueryTurn, session_id: str) -> dict | None:
+def log_done(turn: QueryTurn, session_id: str, llm_usage: dict | None = None) -> dict | None:
     """Queue the record for a finished answer. Returns what the page needs to vote."""
     try:
-        record = turn.record(session_id)
+        record = turn.record(session_id, llm_usage)
         log_query(record)
         return {"session_id": record["session_id"], "ts": record["ts"]}
     except Exception as exc:
         _warn(f"could not build record: {exc}")
         return None
+
+
+def log_cli_answer(question: str, answer: str, chunks: object, llm_usage: dict | None) -> None:
+    """One record for a CLI answer, written before returning. Never raises.
+
+    The CLI has no retrieval trace, so the retrieval lists are empty.
+    """
+    try:
+        turn = QueryTurn(question)
+        turn.tokens = [answer or ""]
+        turn.chunks = [
+            {"source_file": getattr(c, "source_file", ""), "heading": getattr(c, "heading", "")}
+            for c in (chunks if isinstance(chunks, list) else [])
+        ]
+        log_query(turn.record(CLI_SESSION_ID, llm_usage))
+        flush()  # the process exits right after; the daemon writer must finish first
+    except Exception as exc:
+        _warn(f"could not log CLI answer: {exc}")
 
 
 def log_query(record: dict) -> None:
