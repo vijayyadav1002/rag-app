@@ -83,6 +83,8 @@ RERANK_MARGIN = 1.0
 RERANK_TRUST = 0.0
 # Reciprocal rank fusion constant. Rank 1 contributes 1/61 from each list.
 RRF_K = 60
+# Wikilinks scored before the keep-4 cut. The first four in the text are not special.
+LINK_CANDIDATES = 16
 
 
 @dataclass
@@ -245,8 +247,9 @@ def fuse_many(
 
     Each list adds its own reciprocal rank. A tie keeps the higher vector
     score, then whichever passage was seen first, so the first search stays
-    in front when the scores match. `retrieve()` does not call this. Ask
-    fuses one search per wording, and eval stays on a single list.
+    in front when the scores match. Rerank logits are not copied: a score
+    from one wording is not comparable with a score from another. Ask
+    reranks once after this union. `retrieve()` does not call this.
     """
     by_id: dict[str, RetrievedChunk] = {}
     ranks: list[dict[str, int]] = []
@@ -260,10 +263,6 @@ def fuse_many(
                 continue
             if chunk.lexical_score is not None and existing.lexical_score is None:
                 existing.lexical_score = chunk.lexical_score
-            if chunk.rerank_score is not None and (
-                existing.rerank_score is None or chunk.rerank_score > existing.rerank_score
-            ):
-                existing.rerank_score = chunk.rerank_score
             if chunk.vector_score > existing.vector_score:
                 existing.vector_score = chunk.vector_score
         ranks.append(rank)
@@ -371,6 +370,30 @@ def diverse_passages(
     return chosen
 
 
+def reserve_original(
+    chosen: list[RetrievedChunk],
+    original_top: RetrievedChunk | None,
+    limit: int,
+) -> list[RetrievedChunk]:
+    """Keep the original search's first passage inside `limit`.
+
+    Equal-weight fusion lets rewrite lists agree on other passages and
+    push that hit past the cut. A higher-ranked window of the same file
+    and heading is already that section, so it does not take another slot.
+    The reserved passage may be a third hit from its file.
+    """
+    if original_top is None or limit < 1:
+        return list(chosen)
+    if any(chunk.chunk_id == original_top.chunk_id for chunk in chosen):
+        return list(chosen)
+    key = (original_top.source_file, original_top.heading or original_top.chunk_id)
+    if any((chunk.source_file, chunk.heading or chunk.chunk_id) == key for chunk in chosen):
+        return list(chosen)
+    if len(chosen) < limit:
+        return [*chosen, original_top]
+    return [*chosen[: limit - 1], original_top]
+
+
 _WIKILINK = re.compile(r"(?<!!)\[\[([^\]\n]+)\]\]")
 _LINK_STOP = {
     "about", "and", "for", "from", "how", "that", "the", "this",
@@ -466,25 +489,34 @@ def _file_chunks(source_file: str) -> list[RetrievedChunk]:
     return rows
 
 
+def _stop(cancel: threading.Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
 def linked_passages(
     question: str,
     chunks: list[RetrievedChunk],
     scope: str | None = None,
     limit: int = 4,
+    cancel: threading.Event | None = None,
 ) -> list[RetrievedChunk]:
     """One hop from wikilinks in `chunks` into notes not already chosen.
 
-    The linked note is kept when its best passage scores at least 0 against
-    the question, or when the link's file stem or alias shares a question
-    word. A `#heading` link scores that heading when the note has it.
-    A passage with no wikilink does not touch the index.
+    Up to LINK_CANDIDATES notes are scored against the question. The text
+    order is not the keep order: the first four links can all be boilerplate.
+    A note is eligible when its best passage scores at least 0, or when the
+    link's file stem or alias shares a question word. The best `limit`
+    eligible notes are kept. A `#heading` link scores that heading when the
+    note has it. A passage with no wikilink does not touch the index.
     """
     if not any(_WIKILINK.search(chunk.text or "") for chunk in chunks):
         return []
-    targets = wikilink_targets(chunks, _indexed_names(), scope, limit)
+    targets = wikilink_targets(chunks, _indexed_names(), scope, LINK_CANDIDATES)
     question_tokens = _overlap_tokens(question)
     extra: list[RetrievedChunk] = []
     for path, anchor, alias in targets:
+        if _stop(cancel):
+            return []
         rows = _file_chunks(path)
         if anchor:
             headed = [row for row in rows if _heading_matches(row.heading, anchor)]
@@ -501,7 +533,104 @@ def linked_passages(
         trusted = best.rerank_score is not None and best.rerank_score >= RERANK_TRUST
         if trusted or shares:
             extra.append(best)
-    return extra
+    extra.sort(
+        key=lambda chunk: chunk.rerank_score if chunk.rerank_score is not None else float("-inf"),
+        reverse=True,
+    )
+    return extra[:limit]
+
+
+def hybrid_candidates(
+    query: str,
+    candidate_pool: int = 20,
+    scope: str | None = None,
+) -> tuple[list[RetrievedChunk], list[RetrievedChunk], list[RetrievedChunk]]:
+    """Vector and BM25 hits fused by rank. No cross-encoder.
+
+    Ask reranks one pool against the original question. A logit from a
+    rewrite is not comparable with a logit from the question.
+    """
+    vector_hits = vector_search(query, top_k=candidate_pool, scope=scope)
+    lexical_hits = lexical_search(query, top_k=candidate_pool, scope=scope)
+    if lexical_hits:
+        pool = fuse_rrf(vector_hits, lexical_hits, candidate_pool)
+    else:
+        pool = list(vector_hits)
+    return pool, vector_hits, lexical_hits
+
+
+def assemble_passages(
+    question: str,
+    extras: list[str] | None = None,
+    scope: str | None = None,
+    limit: int = 6,
+    per_file: int = 2,
+    link_limit: int = 4,
+    candidate_pool: int = 20,
+    cancel: threading.Event | None = None,
+) -> tuple[list[RetrievedChunk], dict]:
+    """Search the question and each extra wording, then rerank once.
+
+    `retrieve()` stays one search. This is the Ask and CLI selection.
+    `extras` is already cleaned; this function does not call the model.
+    A set cancel returns no passages, so the caller can stop before sources.
+    """
+    phrasings = [question, *(extras or [])]
+    lists: list[list[RetrievedChunk]] = []
+    original_vector: list[RetrievedChunk] = []
+    original_lexical: list[RetrievedChunk] = []
+    original_top: RetrievedChunk | None = None
+    for index, phrasing in enumerate(phrasings):
+        if _stop(cancel):
+            return [], _empty_trace()
+        pool, vector_hits, lexical_hits = hybrid_candidates(
+            phrasing,
+            candidate_pool=candidate_pool,
+            scope=scope,
+        )
+        if index == 0:
+            original_vector = vector_hits
+            original_lexical = lexical_hits
+            original_top = pool[0] if pool else None
+        lists.append(pool)
+    if _stop(cancel):
+        return [], _empty_trace()
+    fused = fuse_many(lists, candidate_pool)
+    if original_top is not None and all(chunk.chunk_id != original_top.chunk_id for chunk in fused):
+        fused = [*fused, original_top]
+    if not fused:
+        trace = _empty_trace()
+        trace["queries"] = phrasings
+        return [], trace
+    ranked = rerank(question, list(fused))
+    best = ranked[0].rerank_score if ranked else None
+    trusted = best is not None and best >= RERANK_TRUST
+    if not trusted:
+        shipped = sorted(ranked, key=lambda chunk: chunk.vector_score, reverse=True)
+        source = "vector"
+    else:
+        shipped = ranked
+        source = "rerank"
+    for chunk in shipped:
+        chunk.rank_source = source
+    collapsed = distinct_passages(shipped, len(shipped))
+    chosen = diverse_passages(collapsed, limit=limit, per_file=per_file)
+    chosen = reserve_original(chosen, original_top, limit)
+    if _stop(cancel):
+        return [], _empty_trace()
+    chosen.extend(linked_passages(question, chosen, scope, link_limit, cancel))
+    if _stop(cancel):
+        return [], _empty_trace()
+    trace = {
+        "best_logit": None if best is None else float(best),
+        "trusted": trusted,
+        "rank_source": source,
+        "vector": _brief(original_vector),
+        "rerank": _brief(ranked),
+        "lexical": _brief(original_lexical),
+        "queries": phrasings,
+    }
+    return prompt_excerpts(chosen), trace
 
 
 def retrieve_explained(

@@ -1,4 +1,4 @@
-const CACHE = "ask-northwind-v31";
+const CACHE = "ask-northwind-v32";
 const SHELL = [
   "/",
   "/library",

@@ -19,12 +19,12 @@ pipeline instead of a single blob at the end.
 A follow-up is not searched as the raw sentence. Pronouns ("what about
 contractors?") embed poorly, and the previous answer is too long to mix
 into the vector. The follow-up is rewritten into one standalone question,
-then that question is rewritten again into a few other wordings a note
-might use. Each wording is searched, the lists are fused, and a wikilink
-in those passages can add the note it names. The answer may combine those
-excerpts. The first question skips the follow-up rewrite and is still
-expanded into other wordings, because the typed words and the note often
-differ.
+then that question is rewritten again into at most three other wordings a
+note might use. The wordings share one candidate pool, which is reranked
+once against the question, and a wikilink in those passages can add the
+note it names. The answer may combine those excerpts. The first question
+skips the follow-up rewrite and is still expanded into other wordings,
+because the typed words and the note often differ.
 """
 
 import re
@@ -37,17 +37,10 @@ from threading import Event
 from library import _in_scope, empty_indexed_rows
 from llm import LLMConfigError, LLMRateLimitError, begin_usage_scope, collect_usage, complete, load_settings, stream as llm_stream
 from query_log import log_cli_answer
-from retrieve import (
-    RetrievedChunk,
-    diverse_passages,
-    fuse_many,
-    linked_passages,
-    prompt_excerpts,
-    retrieve_explained,
-)
+from retrieve import RetrievedChunk, assemble_passages
 
 PREVIEW_CHARS = 240
-NO_INFO = "Answer not found in the documents"
+NO_INFO = "Answer not found in the documents."
 
 _NAME_STOP = {
     "about", "available", "document", "documents", "file", "files",
@@ -113,8 +106,8 @@ HISTORY_MESSAGE_CHARS = 1500
 HISTORY_MAX_CHARS = 6000
 REWRITE_MAX_TOKENS = 80
 RETRIEVAL_QUERY_MAX = 400
-EXPAND_MAX_TOKENS = 320
-EXPAND_MAX_LINES = 8
+EXPAND_MAX_TOKENS = 160
+EXPAND_MAX_LINES = 3
 ASK_LIST_K = 20
 ASK_PASSAGES = 6
 ASK_PER_FILE = 2
@@ -149,7 +142,7 @@ EXPAND_PROMPT = """You rewrite one question into search lines for a document ind
 A question and a note can use different words for the same meaning. An age question may be answered by a date of birth. A manager question may be answered by who someone reports to. A pay question may be answered by a salary. Those are examples, not a closed list. Do this for whatever the question means.
 
 Rules:
-- Output at most 8 lines. One search line per line. No numbering. No bullets. No answer. No citations.
+- Output at most 3 lines. One search line per line. No numbering. No bullets. No answer. No citations.
 - Each line uses words a note might contain for that same meaning.
 - Keep the names and things from the question.
 - Do not repeat the question.
@@ -285,14 +278,22 @@ def clean_expansions(text: str, question: str) -> list[str]:
 
 
 def expand_queries(question: str) -> list[str]:
-    """Other wordings of the same question. Failure searches the question alone."""
+    """Other wordings of the same question.
+
+    A rate limit or a bad model setup stops the turn. Those are not search
+    problems, and swallowing them makes the answer call pay the same quota
+    again. Any other failure searches the question alone.
+    """
     try:
         text = complete(
             EXPAND_PROMPT,
             question,
             max_tokens=EXPAND_MAX_TOKENS,
         )
-    except Exception:
+    except (LLMRateLimitError, LLMConfigError):
+        raise
+    except Exception as exc:
+        print(f"Query expansion failed: {exc}", file=sys.stderr)
         return []
     return clean_expansions(text, question)
 
@@ -301,43 +302,28 @@ def _passages(
     question: str,
     scope: str | None,
     extra: list[str] | None = None,
+    limit: int = ASK_PASSAGES,
+    cancel: Event | None = None,
 ) -> tuple[list[RetrievedChunk], dict]:
     """Search the question and each extra wording, then open one link hop.
 
     `retrieve()` stays a single search of four passages. This is the Ask
     and CLI path only. Pass `extra` when the caller already ran expansion,
-    so a stream can show that stage before search starts.
+    so a stream can show that stage before search starts. `limit` is the
+    passage cap before the link hop.
     """
     if extra is None:
         extra = expand_queries(question)
-    phrasings = [question, *extra]
-    lists: list[list[RetrievedChunk]] = []
-    trace: dict | None = None
-    for phrasing in phrasings:
-        hits, one = retrieve_explained(
-            phrasing,
-            top_k=ASK_LIST_K,
-            scope=scope,
-            hybrid=True,
-        )
-        lists.append(hits)
-        if trace is None:
-            trace = one
-    fused = fuse_many(lists, ASK_LIST_K)
-    chosen = diverse_passages(fused, limit=ASK_PASSAGES, per_file=ASK_PER_FILE)
-    chosen.extend(linked_passages(question, chosen, scope, limit=ASK_LINKS))
-    if trace is None:
-        trace = {
-            "best_logit": None,
-            "trusted": False,
-            "rank_source": "vector",
-            "vector": [],
-            "rerank": [],
-            "lexical": [],
-        }
-    trace = dict(trace)
-    trace["queries"] = phrasings
-    return prompt_excerpts(chosen), trace
+    return assemble_passages(
+        question,
+        extra,
+        scope=scope,
+        limit=limit,
+        per_file=ASK_PER_FILE,
+        link_limit=ASK_LINKS,
+        candidate_pool=ASK_LIST_K,
+        cancel=cancel,
+    )
 
 
 def fallback_query(question: str, history: list[dict[str, str]]) -> str:
@@ -379,7 +365,10 @@ def retrieval_query(question: str, history: list[dict[str, str]]) -> str:
             rewrite_input(question, history),
             max_tokens=REWRITE_MAX_TOKENS,
         )
-    except Exception:
+    except (LLMRateLimitError, LLMConfigError):
+        raise
+    except Exception as exc:
+        print(f"Follow-up rewrite failed: {exc}", file=sys.stderr)
         return fallback_query(question, history)
     cleaned = clean_rewrite(text)
     if cleaned is None:
@@ -406,7 +395,7 @@ def _search_question(question: str, history: list[dict[str, str]]) -> str:
 
 def answer(
     question: str,
-    top_k: int = 4,
+    top_k: int = ASK_PASSAGES,
     history: list | None = None,
     scope: str | None = None,
 ) -> tuple[str, list[RetrievedChunk]]:
@@ -427,8 +416,16 @@ def _answer(
     scope: str | None,
 ) -> tuple[str, list[RetrievedChunk]]:
     turns = normalize_history(history)
-    query = _search_question(question, turns)
-    chunks, _trace = _passages(query, scope)
+    try:
+        query = _search_question(question, turns)
+        chunks, _trace = _passages(query, scope, limit=top_k)
+    except LLMConfigError as exc:
+        return str(exc), []
+    except LLMRateLimitError as exc:
+        # Same wording the streaming path sends as its error event. Exit
+        # non-zero so cli.py and `python generate.py` stop without a traceback.
+        print(f"Generation failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
     if not chunks:
         note = empty_file_note(question, _note_rows(scope))
         if note:
@@ -448,37 +445,57 @@ def _answer(
     return text, chunks
 
 
+def _model_event(exc: Exception) -> dict:
+    """Error event for a model call that must not continue the turn.
+
+    A missing key or a rejected model is the message itself. A rate limit
+    keeps the "Generation failed:" prefix the CLI prints.
+    """
+    if isinstance(exc, LLMConfigError):
+        return {"type": "error", "message": str(exc)}
+    return {"type": "error", "message": f"Generation failed: {exc}"}
+
+
 def answer_stream(
     question: str,
-    top_k: int = 4,
+    top_k: int = ASK_PASSAGES,
     cancel: Event | None = None,
     history: list | None = None,
     scope: str | None = None,
 ) -> Iterator[dict]:
     """Yield pipeline events: status → sources → token* → done (or error).
 
-    `top_k` stays in the signature for callers. Ask uses its own caps:
-    eight extra wordings, six passages, two per file, and four links.
+    `top_k` is the passage cap before the link hop. The default is six.
+    Callers that omit it stay at six. Expansion is at most three wordings,
+    then one rerank, two passages per file, and four links.
     """
     turns = normalize_history(history)
     if turns:
         yield {"type": "status", "stage": "rewriting"}
         if _cancelled(cancel):
             return
-    query = _search_question(question, turns)
+    try:
+        query = _search_question(question, turns)
+    except (LLMConfigError, LLMRateLimitError) as exc:
+        yield _model_event(exc)
+        return
     if _cancelled(cancel):
         return
     yield {"type": "status", "stage": "expanding"}
     if _cancelled(cancel):
         return
-    extra = expand_queries(query)
+    try:
+        extra = expand_queries(query)
+    except (LLMConfigError, LLMRateLimitError) as exc:
+        yield _model_event(exc)
+        return
     if _cancelled(cancel):
         return
     status: dict = {"type": "status", "stage": "retrieving"}
     if turns and query != question:
         status["query"] = query
     yield status
-    chunks, trace = _passages(query, scope, extra)
+    chunks, trace = _passages(query, scope, extra, limit=top_k, cancel=cancel)
     if _cancelled(cancel):
         return
 

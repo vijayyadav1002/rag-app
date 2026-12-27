@@ -241,18 +241,20 @@ That is a model limit; the prompt is the same.
 6. **A follow-up is one search question, then other wordings** (`generate.py`).
    The first question skips the follow-up rewrite. A later one is rewritten
    into a single standalone question (`REWRITE_MAX_TOKENS = 80`). That
-   question, first or follow-up, is then rewritten into at most eight other
-   wordings a note might use (`EXPAND_MAX_TOKENS = 320`). Each wording is
-   searched and the lists are fused. Ask keeps at most two passages per
-   file and six total, then follows up to four `[[wikilinks]]` in those
-   passages. The answer may combine those excerpts and may compute a value
-   that follows from them. Today's date is in the prompt. If the excerpts
-   do not support an answer, the reply is `Answer not found in the documents`.
+   question, first or follow-up, is then rewritten into at most three other
+   wordings a note might use (`EXPAND_MAX_TOKENS = 160`). The pools are
+   fused and reranked once against that question. The original search's
+   first passage keeps a slot. Ask keeps at most two passages per file and
+   six total, then scores linked notes and keeps the best four. The answer
+   may combine those excerpts and may compute a value that follows from
+   them. Today's date is in the prompt. If the excerpts do not support an
+   answer, the reply is `Answer not found in the documents.`
    The answer prompt still includes the recent turns (at most 8 messages and
    6,000 characters). If the rewrite fails, search uses the previous
-   question plus the new one, capped at 400 characters. `eval.py` stays one
-   query and top 4. `cli.py` does not send history and does use the extra
-   wordings.
+   question plus the new one, capped at 400 characters. The first four
+   `eval.py` columns stay one query and top 4. The ask column calls the
+   same selection with no extra wordings and does not call the model.
+   `cli.py` does not send history and does use the extra wordings.
 
 ## What I'd add for a production version (interview talking points)
 
@@ -326,7 +328,7 @@ rebuilds everything. Every item below is still not built.
 | `media.py` | PDF text layer, empty-page embedded-image OCR, image OCR, and image/PDF staging |
 | `static/render.js` | Shared Markdown renderer. Mermaid draws only a closed fence |
 | `static/vendor/mermaid.min.js` | Mermaid 11.17.2, same origin |
-| `static/sw.js` | Cache the UI shell only (`ask-northwind-v21`; not `/ws` or `/api/*`) |
+| `static/sw.js` | Cache the UI shell only (`ask-northwind-v32`; not `/ws` or `/api/*`) |
 
 ## Web UI
 

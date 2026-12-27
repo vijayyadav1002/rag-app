@@ -3,13 +3,13 @@ Tiny retrieval evaluation harness.
 
 This is the concrete "accuracy" story: a hand-labeled set of questions with
 a known correct source document, scored with recall@k (did the correct
-source appear anywhere in the top-k retrieved chunks?). Four columns:
+source appear anywhere in the top-k retrieved chunks?). Five columns:
 vector search alone, rerank order with the confidence gate off, the
 shipped retrieve() that keeps rerank order only when the best logit is
-at least 0, and that same gate on the hybrid candidate pool. The
-rerank-order column exists so a rerank mistake stays visible after the
-gate fixes it. Ask and the CLI use the fused pool. The first three
-columns stay on the vector pool.
+at least 0, that same gate on the hybrid candidate pool, and Ask's
+assembler with no extra wordings. The rerank-order column exists so a
+rerank mistake stays visible after the gate fixes it. The first three
+columns stay on the vector pool. The ask column does not call the model.
 
 In a production system this set would be much larger and ideally sourced
 from real user queries / support tickets, and you'd also track precision
@@ -19,7 +19,7 @@ whether the right doc was retrieved. See README.md for that discussion.
 
 from dataclasses import dataclass
 
-from retrieve import retrieve, vector_search
+from retrieve import assemble_passages, retrieve, vector_search
 
 TEST_SET = [
     ("How many PTO days do I accrue per year?", "pto_policy.md"),
@@ -96,6 +96,12 @@ def _hybrid(query: str, top_k: int):
     )
 
 
+def _ask(query: str, top_k: int):
+    """Ask selection with no rewrite list. Does not call the LLM."""
+    chunks, _trace = assemble_passages(query, [], limit=top_k)
+    return chunks
+
+
 if __name__ == "__main__":
     print(f"Evaluating on {len(TEST_SET)} hand-labeled queries...\n")
 
@@ -104,9 +110,10 @@ if __name__ == "__main__":
         evaluate(_rerank_order, "rerank order"),
         evaluate(_confident, "confident"),
         evaluate(_hybrid, "hybrid"),
+        evaluate(_ask, "ask"),
     ]
 
-    print(f"{'k':<4}{'vector only':<16}{'rerank order':<16}{'confident':<16}{'hybrid':<16}")
+    print(f"{'k':<4}{'vector only':<16}{'rerank order':<16}{'confident':<16}{'hybrid':<16}{'ask':<16}")
     for k in columns[0][0].recall_at_k:
         cells = [f"{col.recall_at_k[k]:<16.0%}" for col, _misses in columns]
         print(f"{k:<4}{''.join(cells)}")
