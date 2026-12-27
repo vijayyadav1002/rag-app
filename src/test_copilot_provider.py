@@ -956,7 +956,17 @@ import retrieve
 from retrieve import RetrievedChunk
 
 chunk = RetrievedChunk(chunk_id="c1", source_file="pto_policy.md", text="PTO is 15 days.", vector_score=0.9)
-retrieve.retrieve_explained = lambda *a, **k: ([chunk], {})
+_trace = {
+    "best_logit": 1.0,
+    "trusted": True,
+    "rank_source": "rerank",
+    "vector": [],
+    "rerank": [],
+    "lexical": [],
+    "queries": [],
+}
+retrieve.retrieve_explained = lambda *a, **k: ([chunk], dict(_trace))
+retrieve.assemble_passages = lambda *a, **k: ([chunk], dict(_trace))
 script = sys.argv[2]
 sys.argv = [script, "How many days of PTO do I get per year?"]
 runpy.run_path(script, run_name="__main__")
@@ -1045,8 +1055,11 @@ class NonStreamingRateLimitTests(CopilotTestCase):
                 self.assertEqual((row["v"], row["session_id"]), (2, "cli"))
                 self.assertEqual(row["answer"], "hello from copilot")
                 self.assertEqual(row["citations"], ["pto_policy.md"])
-                call = row["llm_usage"]["calls"][0]
-                self.assertEqual((call["kind"], call["outcome"]), ("complete", "ok"))
+                calls = row["llm_usage"]["calls"]
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all(
+                    (call["kind"], call["outcome"]) == ("complete", "ok") for call in calls
+                ))
 
 
 if __name__ == "__main__":

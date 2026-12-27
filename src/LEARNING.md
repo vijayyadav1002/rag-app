@@ -41,11 +41,11 @@ This app does that in two clocks:
 
 **Online (every question)**
 
-3. `retrieve.py` embeds the question with the **same** Nomic model, but prefixed `search_query: ` (not `search_document: `). It asks FAISS for the 20 nearest chunks. Ask’s candidate pool is the RRF union of that list and the BM25 top 20 from `src/lexical.py` (`k1 = 1.5`, `b = 0.75`; tokens are `[a-z0-9]+` after lowercasing; RRF `k = 60`). `answer` and `answer_stream` pass `hybrid=True`. A query with no tokens leaves the pool unchanged. A **cross-encoder** reranker (still MiniLM) then scores that pool. If the best score is at least 0, that order is what ships. If the best score is negative, vector order of that pool ships instead, and the scores stay attached. Either way the next step sees the top 4. The confident eval column is still the vector pool plus that same gate.
+3. `retrieve.py` embeds the question with the **same** Nomic model, but prefixed `search_query: ` (not `search_document: `). It asks FAISS for the 20 nearest chunks. `retrieve()` still returns the top 4. Ask searches the question plus at most three other wordings. Each wording’s pool is the RRF union of the vector top 20 and the BM25 top 20 from `src/lexical.py` (`k1 = 1.5`, `b = 0.75`; tokens are `[a-z0-9]+` after lowercasing; RRF `k = 60`), with no per-wording rerank. A query with no tokens leaves that pool unchanged. Those pools are fused, the original search’s first passage stays in the pool, and one **cross-encoder** pass (still MiniLM) scores it against the original question. If the best score is at least 0, that order ships. If it is negative, vector order of that pool ships, and the scores stay attached. Ask then keeps at most two passages per file and six total, reserves the original search’s first passage, and may add up to four linked notes. The confident eval column is still the vector pool plus that same gate.
 4. `generate.py` may widen a hit before the prompt is built. A chunk whose rerank score is at least 0 and within 1.0 of the best score in that list is replaced by its `##` section (the heading plus up to 4,000 characters of body). On the 11 shipped files every section already fits in the 800-character window, so the prompt text matches the chunk until a longer document is indexed. The prompt then says: answer ONLY from these numbered excerpts; cite `[1]`; if it’s not there, say you don’t know. A follow-up is not embedded as typed. It is rewritten into one standalone search question first. The earlier turns go into the answer prompt, not into the vector. `llm.py` sends the prompt to whatever you configured (Claude, Ollama, OpenAI-compatible, …).
 5. `cli.py` prints the answer and whether the reranker ordered the sources. `server.py` + `static/index.html` stream the same pipeline over a WebSocket so you can watch retrieve → sources → tokens. The browser keeps threads in `localStorage`. A library edit reaches search only after Approve and then Re-index.
 
-**Eval is retrieval, not answer grading.** `eval.py` has 20 hand-labeled `(question, source file)` pairs. The metric is recall@k: did the right *document* appear in the top-k chunks? At rank 1 the four columns are 95% vector, 95% ungated rerank, 100% confident, and 100% hybrid. All four are 100% at 3 and at 5. The confident column is still the vector pool plus the gate, so the laptop-return miss stays visible in the ungated column. Vector still misses the new-hire health-enrollment question. Hybrid misses none. The disagreement is the interesting part; it is in Part 7.
+**Eval is retrieval, not answer grading.** `eval.py` has 20 hand-labeled `(question, source file)` pairs. The metric is recall@k: did the right *document* appear in the top-k chunks? At rank 1 the five columns are 95% vector, 95% ungated rerank, 100% confident, 100% hybrid, and 100% ask. All five are 100% at 3 and at 5. The ask column calls `assemble_passages` with no extra wordings and does not call the model. The confident column is still the vector pool plus the gate, so the laptop-return miss stays visible in the ungated column. Vector still misses the new-hire health-enrollment question. Hybrid misses none. Ask misses none. The disagreement is the interesting part; it is in Part 7.
 
 We did **not** use LangChain or LlamaIndex. Each stage is a flat Python file you can read.
 
@@ -275,7 +275,7 @@ Question: How many PTO days do I get per year?
 
 A good answer sounds like: full-time employees accrue 15 days per year (1.25/month); 20 days after 5 years of tenure `[1]`. A small Ollama model may skip citations or hedge more; the prompt did not change.
 
-If you asked about the cafeteria menu, retrieve still returns *some* nearest neighbors (the index always has a nearest neighbor). They will be irrelevant. The model is supposed to say it does not have that information. If retrieve returned literally zero chunks we short-circuit with `NO_INFO` and never call the LLM — that is a defensive branch; with 52 chunks and `top_k=4` you almost always get four hits.
+If you asked about the cafeteria menu, retrieve still returns *some* nearest neighbors (the index always has a nearest neighbor). They will be irrelevant. The model is supposed to reply `Answer not found in the documents.` If retrieve returned literally zero chunks we short-circuit with `NO_INFO` and never call the LLM — that is a defensive branch; with 52 chunks and `top_k=4` you almost always get four hits. Ask searches extra wordings before that, and `retrieve()` itself is still one query.
 
 ---
 
@@ -503,8 +503,8 @@ Sent as the `system` role, not mixed into the user message. That is the API’s 
 1. You are Northwind’s internal assistant — sets tone, not facts.
 2. Use **ONLY** the numbered excerpts.
 3. Cite `[1]` or `[1][3]` on every factual claim.
-4. If the excerpts are insufficient, say the `NO_INFO` sentence instead of guessing.
-5. No outside knowledge, even if you (the model) are “sure.”
+4. If the excerpts do not support an answer, the entire reply is the `NO_INFO` sentence: `Answer not found in the documents.`
+5. A value that follows from the excerpts is allowed (arithmetic, a date difference, a fact split across excerpts). A fact the excerpts do not contain is not.
 6. When a conversation is included, use it to resolve the referent. Cite only this request’s excerpts.
 7. Be concise, in Markdown. Citation markers stay plain text, not links.
 
@@ -519,7 +519,7 @@ Each block includes `source_file` so the model can mention the policy name, but 
 **`answer()` — CLI path**
 
 1. `normalize_history`, then `retrieval_query` when there is history.
-2. `prompt_excerpts(retrieve(query, top_k=4))`.
+2. Up to three other wordings of that question. Each wording contributes a hybrid candidate pool. Those pools are fused, reranked once against the question, collapsed to one window per file and heading, then cut to at most two passages per file (six total). The original search's first passage keeps a slot. One wikilink hop scores the linked notes and keeps the best four. `prompt_excerpts` runs on that list. `retrieve()` itself is still one search of top 4. `eval.py` adds an ask column that calls this selection with no extra wordings and does not call the model.
 3. If no chunks: return `NO_INFO` without calling the API (save money, skip a useless call).
 4. `complete(SYSTEM_PROMPT, prompt)` in `llm.py`. `complete` defaults to `MAX_TOKENS` (500) and accepts `max_tokens`; the rewrite uses 80.
 5. Return `(text, chunks)`. The chunks are the prompt excerpts, so a citation lines up with what the model read.
@@ -533,6 +533,7 @@ Same retrieve and same prompt. Different delivery:
 | Event | When | Why the UI cares |
 |-------|------|------------------|
 | `status` / `rewriting` | Follow-up only, before the rewrite call | The UI says “Reading the conversation…” |
+| `status` / `expanding` | Before the extra wordings | The UI says “Looking for related wording…” |
 | `status` / `retrieving` | Before search | User sees that RAG is not “the model thinking”; search is a real stage. Includes `query` when the search text differs from what was typed |
 | `sources` | After retrieve and `prompt_excerpts` | Teaching surface: these excerpts, each `expanded` or not, plus `ranking` |
 | `error` + `NO_INFO` | Empty retrieve | No LLM call |
@@ -615,7 +616,7 @@ Library is a second page, not a panel on Ask. A Markdown upload or delete stages
 
 Upload runs `format_markdown` (`FORMAT_MAX_TOKENS = 4096`) through the same `complete()` Ask uses. The formatter must return one `#` title and `##` sections, with no `###`. A bad result, a truncation, or a missing model stores the raw text as a hand edit (`origin` `manual`) and keeps the error on the proposal. **Save draft** writes the textarea and does not call the model. The Format button saves that textarea first, then calls `POST /api/review/{path}/format`. A bad result returns 422 and does not replace the saved body. Upload is the path that keeps the raw file and the error message when formatting fails before a proposal exists. **Approve** writes or deletes the live file, then drops the proposal. If the live mtime no longer matches `base_mtime_ns`, Approve returns 409 and writes nothing. **Reject** drops the proposal. The lock is in front of the website. Approve remains the human gate.
 
-`list_docs` states for Markdown, PDF, and images are `indexed`, `changed` (indexed, digest or mtime moved), `not_indexed`, and `missing_on_disk`. An image with no OCR text can still be `indexed` with zero chunks. The list stays available during a rebuild. Ask, upload, delete, and review mutations return 409 while Re-index holds the lock. The service worker cache name is `ask-northwind-v21`. It precaches `/`, `/library`, `/app.css`, `/render.js`, and `/vendor/mermaid.min.js`, and never caches `/ws` or `/api/*`. Offline Library copy is “You're offline.”
+`list_docs` states for Markdown, PDF, and images are `indexed`, `changed` (indexed, digest or mtime moved), `not_indexed`, and `missing_on_disk`. An image with no OCR text can still be `indexed` with zero chunks. The list stays available during a rebuild. Ask, upload, delete, and review mutations return 409 while Re-index holds the lock. The service worker cache name is `ask-northwind-v32`. It precaches `/`, `/library`, `/app.css`, `/render.js`, and `/vendor/mermaid.min.js`, and never caches `/ws` or `/api/*`. Offline Library copy is “You're offline.”
 
 **Python is a fine language for this.** The embedding and FAISS ecosystem is Python-first. FastAPI’s WebSocket support is enough. The RAG core would look the same behind any other transport (SSE, gRPC, a job queue).
 
@@ -635,12 +636,12 @@ Upload runs `format_markdown` (`FORMAT_MAX_TOKENS = 4096`) through the same `com
 | `sessions.json` | Session rows; gitignored |
 | `media.py` | PDF text layer, OCR of empty-page embedded images, image OCR, and image/PDF bytes until Approve |
 | `static/render.js` | Shared Markdown renderer for Ask and Library |
-| `static/sw.js` | Shell cache `ask-northwind-v21` |
+| `static/sw.js` | Shell cache `ask-northwind-v32` |
 | `.env.example` | Commented sample: one provider, optional `DOCS_DIR`, optional `HOST` / `PORT`, commented `LOCK_PASSWORD`. Copy to `.env` |
 | `index/` | Built artifacts; gitignored |
 | `.venv/` | Python 3.12 environment; gitignored. 3.12 not 3.14 because FAISS / sentence-transformers wheels lag on brand-new CPython |
 | `lexical.py` | Okapi BM25 over chunk text; `k1 = 1.5`, `b = 0.75`; tokens `[a-z0-9]+` |
-| `README.md` | Operator’s manual + the four-column eval story + production talking points we did not implement |
+| `README.md` | Operator’s manual + the five-column eval story + production talking points we did not implement |
 
 ---
 
@@ -729,7 +730,7 @@ Retrieval-augmented generation: fetch relevant pieces of a knowledge base, put t
 
 **“Walk me through your pipeline.”**
 
-Markdown → heading-aware chunks with overlap and a title prefix → Nomic v1.5 embeddings (`search_document:` / `search_query:`), L2-normalized → FAISS IndexFlatIP → query embed → vector top 20 union BM25 top 20 (`src/lexical.py`, `k1 = 1.5`, `b = 0.75`, RRF `k = 60`; a tokenless query leaves the pool unchanged) → MiniLM cross-encoder rerank → keep that order only if the best logit is ≥ 0, else vector order of that pool → top 4 → a strong hit may become its `##` section → grounded system prompt and `[n]` citations. A follow-up is rewritten into one search question first; the recent turns stay in the answer prompt. Library edits wait for Approve, then Re-index. `llm.py` is Anthropic or OpenAI-compatible. The UI is one browser-tab thread. Eval is recall@k on 20 labeled questions, retrieval only, four columns (95% / 95% / 100% / 100% at rank 1), and it does not expand sections. The confident column is still the vector pool plus the gate.
+Markdown → heading-aware chunks with overlap and a title prefix → Nomic v1.5 embeddings (`search_document:` / `search_query:`), L2-normalized → FAISS IndexFlatIP → query embed → vector top 20 union BM25 top 20 (`src/lexical.py`, `k1 = 1.5`, `b = 0.75`, RRF `k = 60`; a tokenless query leaves the pool unchanged) → MiniLM cross-encoder rerank → keep that order only if the best logit is ≥ 0, else vector order of that pool → top 4 → a strong hit may become its `##` section → grounded system prompt and `[n]` citations. A follow-up is rewritten into one search question first; the recent turns stay in the answer prompt. Library edits wait for Approve, then Re-index. `llm.py` is Anthropic or OpenAI-compatible. The UI is one browser-tab thread. Eval is recall@k on 20 labeled questions, retrieval only, five columns (95% / 95% / 100% / 100% / 100% at rank 1), and it does not expand sections. The ask column does not call the model. The confident column is still the vector pool plus the gate.
 
 **“Why not just use a bigger context window?”**
 
@@ -745,7 +746,7 @@ Overlap: facts on a cut appear in two windows. Headings: don’t split a section
 
 **“Bi-encoder vs cross-encoder?”**
 
-Bi-encoder embeds query and doc separately — fast, indexable. Ours is Nomic v1.5 (768-D, asymmetric prefixes). Cross-encoder reads both together — a second opinion, too slow for the full corpus. Ours is MiniLM trained on MS MARCO. Ask unions the vector top 20 with the BM25 top 20, scores that pool with the cross-encoder, and ships the rerank order only when the best logit is at least 0.
+Bi-encoder embeds query and doc separately — fast, indexable. Ours is Nomic v1.5 (768-D, asymmetric prefixes). Cross-encoder reads both together — a second opinion, too slow for the full corpus. Ours is MiniLM trained on MS MARCO. Ask unions the vector top 20 with the BM25 top 20 for the question and for at most three other wordings, reranks that fused pool once against the question, and ships the rerank order only when the best logit is at least 0.
 
 **“Why `search_document:` and `search_query:`?”**
 
@@ -781,7 +782,7 @@ Sentence-transformers, FAISS, and the Anthropic/OpenAI SDKs are native here. The
 
 **“What would you add in production?”** (from the README, be honest about what you did not build)
 
-Hybrid BM25 is already in: Ask’s pool is the RRF union of the vector top 20 and the BM25 top 20 (`src/lexical.py`, `k1 = 1.5`, `b = 0.75`, RRF `k = 60`). A query with no tokens leaves that pool unchanged. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. A PDF text layer, OCR of an empty page's embedded images, and image OCR text are searchable after Re-index. A page that already has text is not OCR'd. A file that still yields zero chunks is indexed and badged no text extracted. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. Still not built: multi-query expansion beyond the one standalone follow-up question this demo already writes, metadata filters (dept, effective date), a chunk-size sweep on eval, a larger eval from real tickets, answer-level metrics, citation verification, caching, PII / prompt-injection guardrails, and a server-side list of past chats. The browser already keeps recent threads locally.
+Hybrid BM25 is already in: Ask’s pool is the RRF union of the vector top 20 and the BM25 top 20 (`src/lexical.py`, `k1 = 1.5`, `b = 0.75`, RRF `k = 60`). A query with no tokens leaves that pool unchanged. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. A PDF text layer, OCR of an empty page's embedded images, and image OCR text are searchable after Re-index. A page that already has text is not OCR'd. A file that still yields zero chunks is indexed and badged no text extracted. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. Ask already searches up to three other wordings of a question, fuses those pools, and reranks once against the question, then keeps other files and follows one wikilink hop. Still not built: metadata filters (dept, effective date), a chunk-size sweep on eval, a larger eval from real tickets, answer-level metrics, citation verification, caching, PII / prompt-injection guardrails, and a server-side list of past chats. The browser already keeps recent threads locally.
 
 **“Show me a bug in your own system.”**
 
@@ -791,11 +792,11 @@ Ungated rerank prefers IT security over equipment return for the laptop query; t
 
 ## Part 9 — What we deliberately did not build
 
-The README’s “production version” list is not a backlog we forgot. It is the boundary of a learning build. The review queue, section text in the prompt, the rerank confidence gate, the stale-index note, one-question follow-up rewrite, the website master lock, hybrid BM25, folder upload, preview wikilinks, one-file re-index, Mermaid diagrams, image and PDF preview, PDF text-layer indexing, OCR of a PDF page with no text layer from its embedded images, and local OCR of image files are already in the repo. Ask’s candidate pool is the RRF union of the vector top 20 and the BM25 top 20, then the same cross-encoder and the same gate. The confident column is still the vector pool plus the gate. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. The table is what is still out.
+The README’s “production version” list is not a backlog we forgot. It is the boundary of a learning build. The review queue, section text in the prompt, the rerank confidence gate, the stale-index note, one-question follow-up rewrite, at most three other search wordings, one shared rerank, one answer-time wikilink hop, the website master lock, hybrid BM25, folder upload, preview wikilinks, one-file re-index, Mermaid diagrams, image and PDF preview, PDF text-layer indexing, OCR of a PDF page with no text layer from its embedded images, and local OCR of image files are already in the repo. Each wording’s pool is the RRF union of the vector top 20 and the BM25 top 20. Those pools are fused and reranked once against the question. The confident column is still the vector pool plus the gate. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. The table is what is still out.
 
 | Not built | Why it exists in real systems | Why it’s omitted here |
 |-----------|-------------------------------|------------------------|
-| Multi-query expansion and a chat log | Several searches per turn, and a sidebar of old threads | One standalone rewrite is visible on the turn. The thread is this tab only |
+| A server-side chat log | A sidebar of old threads stored for every user | The thread stays in this browser. Ask does search several wordings per turn |
 | Metadata filters | Don’t retrieve an obsolete policy version | One version of each doc |
 | LangChain / LiteLLM | Faster to scaffold / one model string for 100 vendors | Hides stages; we kept two HTTP shapes visible |
 | Answer grading / RAGAS | Know if the *sentence* is right | Would call an LLM from eval and mix failure modes |
@@ -816,6 +817,6 @@ Every retrieval idea left on the list (HNSW, stemming, 1,200-character windows) 
 3. Run `python llm.py` to show which provider resolved, then `python cli.py "How many PTO days do I get per year?"` and show `[1]` next to `pto_policy.md`.
 4. In the UI, ask the same question and expand **Retrieved context** — “this is retrieval; the model has not written yet.” Ask “what about contractors?” next and show the standalone search line, then New chat. The first thread stays in Recent conversations.
 5. Ask the laptop-return question in the UI. The excerpts should stay on the equipment policy, with the note that the reranker was below 0. Then run `python retrieve.py` on that question and show the ungated flip to IT security beside the confident block, which is still the vector pool plus the gate: “this is why eval still prints the ungated column.” The hybrid block is the pool Ask searched.
-6. Run `python eval.py` and say the four columns: 95% / 95% / 100% / 100% at rank 1, and 100% at 3 and at 5. Name the two ungated misses. Confident misses none. Hybrid misses none.
+6. Run `python eval.py` and say the five columns: 95% / 95% / 100% / 100% / 100% at rank 1, and 100% at 3 and at 5. Name the two ungated misses. Confident misses none. Hybrid misses none. Ask misses none.
 
 If you can do those six steps without notes, you can explain this application to anyone.
