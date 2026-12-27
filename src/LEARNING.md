@@ -275,7 +275,7 @@ Question: How many PTO days do I get per year?
 
 A good answer sounds like: full-time employees accrue 15 days per year (1.25/month); 20 days after 5 years of tenure `[1]`. A small Ollama model may skip citations or hedge more; the prompt did not change.
 
-If you asked about the cafeteria menu, retrieve still returns *some* nearest neighbors (the index always has a nearest neighbor). They will be irrelevant. The model is supposed to say it does not have that information. If retrieve returned literally zero chunks we short-circuit with `NO_INFO` and never call the LLM — that is a defensive branch; with 52 chunks and `top_k=4` you almost always get four hits.
+If you asked about the cafeteria menu, retrieve still returns *some* nearest neighbors (the index always has a nearest neighbor). They will be irrelevant. The model is supposed to reply `Answer not found in the documents`. If retrieve returned literally zero chunks we short-circuit with `NO_INFO` and never call the LLM — that is a defensive branch; with 52 chunks and `top_k=4` you almost always get four hits. Ask searches extra wordings before that, and `retrieve()` itself is still one query.
 
 ---
 
@@ -503,8 +503,8 @@ Sent as the `system` role, not mixed into the user message. That is the API’s 
 1. You are Northwind’s internal assistant — sets tone, not facts.
 2. Use **ONLY** the numbered excerpts.
 3. Cite `[1]` or `[1][3]` on every factual claim.
-4. If the excerpts are insufficient, say the `NO_INFO` sentence instead of guessing.
-5. No outside knowledge, even if you (the model) are “sure.”
+4. If the excerpts do not support an answer, the entire reply is the `NO_INFO` sentence: `Answer not found in the documents`.
+5. A value that follows from the excerpts is allowed (arithmetic, a date difference, a fact split across excerpts). A fact the excerpts do not contain is not.
 6. When a conversation is included, use it to resolve the referent. Cite only this request’s excerpts.
 7. Be concise, in Markdown. Citation markers stay plain text, not links.
 
@@ -519,7 +519,7 @@ Each block includes `source_file` so the model can mention the policy name, but 
 **`answer()` — CLI path**
 
 1. `normalize_history`, then `retrieval_query` when there is history.
-2. `prompt_excerpts(retrieve(query, top_k=4))`.
+2. Up to eight other wordings of that question, one hybrid search each, fused, then at most two passages per file (six total) and one wikilink hop (four notes). `prompt_excerpts` runs on that list. `retrieve()` itself is still one search of top 4, and `eval.py` uses that.
 3. If no chunks: return `NO_INFO` without calling the API (save money, skip a useless call).
 4. `complete(SYSTEM_PROMPT, prompt)` in `llm.py`. `complete` defaults to `MAX_TOKENS` (500) and accepts `max_tokens`; the rewrite uses 80.
 5. Return `(text, chunks)`. The chunks are the prompt excerpts, so a citation lines up with what the model read.
@@ -533,6 +533,7 @@ Same retrieve and same prompt. Different delivery:
 | Event | When | Why the UI cares |
 |-------|------|------------------|
 | `status` / `rewriting` | Follow-up only, before the rewrite call | The UI says “Reading the conversation…” |
+| `status` / `expanding` | Before the extra wordings | The UI says “Looking for related wording…” |
 | `status` / `retrieving` | Before search | User sees that RAG is not “the model thinking”; search is a real stage. Includes `query` when the search text differs from what was typed |
 | `sources` | After retrieve and `prompt_excerpts` | Teaching surface: these excerpts, each `expanded` or not, plus `ranking` |
 | `error` + `NO_INFO` | Empty retrieve | No LLM call |
@@ -781,7 +782,7 @@ Sentence-transformers, FAISS, and the Anthropic/OpenAI SDKs are native here. The
 
 **“What would you add in production?”** (from the README, be honest about what you did not build)
 
-Hybrid BM25 is already in: Ask’s pool is the RRF union of the vector top 20 and the BM25 top 20 (`src/lexical.py`, `k1 = 1.5`, `b = 0.75`, RRF `k = 60`). A query with no tokens leaves that pool unchanged. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. A PDF text layer, OCR of an empty page's embedded images, and image OCR text are searchable after Re-index. A page that already has text is not OCR'd. A file that still yields zero chunks is indexed and badged no text extracted. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. Still not built: multi-query expansion beyond the one standalone follow-up question this demo already writes, metadata filters (dept, effective date), a chunk-size sweep on eval, a larger eval from real tickets, answer-level metrics, citation verification, caching, PII / prompt-injection guardrails, and a server-side list of past chats. The browser already keeps recent threads locally.
+Hybrid BM25 is already in: Ask’s pool is the RRF union of the vector top 20 and the BM25 top 20 (`src/lexical.py`, `k1 = 1.5`, `b = 0.75`, RRF `k = 60`). A query with no tokens leaves that pool unchanged. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. A PDF text layer, OCR of an empty page's embedded images, and image OCR text are searchable after Re-index. A page that already has text is not OCR'd. A file that still yields zero chunks is indexed and badged no text extracted. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. Ask already searches up to eight other wordings of a question and fuses those lists, then keeps other files and follows one wikilink hop. Still not built: metadata filters (dept, effective date), a chunk-size sweep on eval, a larger eval from real tickets, answer-level metrics, citation verification, caching, PII / prompt-injection guardrails, and a server-side list of past chats. The browser already keeps recent threads locally.
 
 **“Show me a bug in your own system.”**
 
@@ -791,11 +792,11 @@ Ungated rerank prefers IT security over equipment return for the laptop query; t
 
 ## Part 9 — What we deliberately did not build
 
-The README’s “production version” list is not a backlog we forgot. It is the boundary of a learning build. The review queue, section text in the prompt, the rerank confidence gate, the stale-index note, one-question follow-up rewrite, the website master lock, hybrid BM25, folder upload, preview wikilinks, one-file re-index, Mermaid diagrams, image and PDF preview, PDF text-layer indexing, OCR of a PDF page with no text layer from its embedded images, and local OCR of image files are already in the repo. Ask’s candidate pool is the RRF union of the vector top 20 and the BM25 top 20, then the same cross-encoder and the same gate. The confident column is still the vector pool plus the gate. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. The table is what is still out.
+The README’s “production version” list is not a backlog we forgot. It is the boundary of a learning build. The review queue, section text in the prompt, the rerank confidence gate, the stale-index note, one-question follow-up rewrite, several search wordings, one answer-time wikilink hop, the website master lock, hybrid BM25, folder upload, preview wikilinks, one-file re-index, Mermaid diagrams, image and PDF preview, PDF text-layer indexing, OCR of a PDF page with no text layer from its embedded images, and local OCR of image files are already in the repo. Ask’s candidate pool is the RRF union of the vector top 20 and the BM25 top 20, then the same cross-encoder and the same gate. The confident column is still the vector pool plus the gate. An upload while a folder pill is selected is staged at `folder/basename`. Approve still does not rebuild. `[[target]]` and `[[target|label]]` open a resolved note in the preview. Ambiguous stems stay text. `![[note]]` and `![[note.md]]` stay text. An image or PDF reference renders. `POST /api/reindex` with `{"paths": [...]}` embeds those files only, copies the other vectors and the other digests, refuses an empty corpus without replacing the index, and falls back to a full `build()` when the faiss row count disagrees with the pickle. The page button still rebuilds everything. The table is what is still out.
 
 | Not built | Why it exists in real systems | Why it’s omitted here |
 |-----------|-------------------------------|------------------------|
-| Multi-query expansion and a chat log | Several searches per turn, and a sidebar of old threads | One standalone rewrite is visible on the turn. The thread is this tab only |
+| A server-side chat log | A sidebar of old threads stored for every user | The thread stays in this browser. Ask does search several wordings per turn |
 | Metadata filters | Don’t retrieve an obsolete policy version | One version of each doc |
 | LangChain / LiteLLM | Faster to scaffold / one model string for 100 vendors | Hides stages; we kept two HTTP shapes visible |
 | Answer grading / RAGAS | Know if the *sentence* is right | Would call an LLM from eval and mix failure modes |

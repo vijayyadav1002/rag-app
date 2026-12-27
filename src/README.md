@@ -238,13 +238,21 @@ That is a model limit; the prompt is the same.
    are already one chunk per section, so this matters once a longer file
    is in the index.
 
-6. **A follow-up is one search question** (`generate.py`). The first
-   question is embedded as typed. A later one is rewritten into a single
-   standalone question (`REWRITE_MAX_TOKENS = 80`) before retrieve. The
-   answer prompt still includes the recent turns (at most 8 messages and
+6. **A follow-up is one search question, then other wordings** (`generate.py`).
+   The first question skips the follow-up rewrite. A later one is rewritten
+   into a single standalone question (`REWRITE_MAX_TOKENS = 80`). That
+   question, first or follow-up, is then rewritten into at most eight other
+   wordings a note might use (`EXPAND_MAX_TOKENS = 320`). Each wording is
+   searched and the lists are fused. Ask keeps at most two passages per
+   file and six total, then follows up to four `[[wikilinks]]` in those
+   passages. The answer may combine those excerpts and may compute a value
+   that follows from them. Today's date is in the prompt. If the excerpts
+   do not support an answer, the reply is `Answer not found in the documents`.
+   The answer prompt still includes the recent turns (at most 8 messages and
    6,000 characters). If the rewrite fails, search uses the previous
-   question plus the new one, capped at 400 characters. `eval.py` and
-   `cli.py` do not send history.
+   question plus the new one, capped at 400 characters. `eval.py` stays one
+   query and top 4. `cli.py` does not send history and does use the extra
+   wordings.
 
 ## What I'd add for a production version (interview talking points)
 
@@ -267,10 +275,6 @@ corpus without replacing the index, and falls back to a full `build()`
 when the faiss row count disagrees with the pickle. The page button still
 rebuilds everything. Every item below is still not built.
 
-- **Multi-query expansion**: Ask already rewrites one follow-up into a
-  single standalone search question. A production system often searches
-  several phrasings, or a hypothetical answer, and fuses those lists.
-  That extra fan-out is not here.
 - **Metadata filtering**: tag chunks with department, doc type, or
   recency, and let retrieval filter/boost on that — critical once you
   have hundreds of documents and multiple doc versions where an
